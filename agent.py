@@ -213,9 +213,9 @@ def complete(endpoint, messages, timeout=1800, settings=None, allowed_actions=No
     return content
 
 
-def reusable_reads(transcript, files, official, diff_reader):
-    """Replay only a verified prefix of successful, read-only model actions."""
-    if transcript is None:
+def reusable_reads(transcript, files, official, diff_reader, *, retry=False):
+    """Verify every page. Within one job, edits need not invalidate unrelated reads."""
+    if transcript is None or not Path(transcript).is_file():
         return
     with Path(transcript).open() as log:
         for line in log:
@@ -223,24 +223,47 @@ def reusable_reads(transcript, files, official, diff_reader):
                 record = json.loads(line)
                 raw = record["response"]
                 action = json.loads(raw)
-                kind, name = action["action"], action["path"]
+                kind = action["action"]
                 if kind not in {"read", "upstream", "diff"} or record.get("tool_error"):
+                    if retry:
+                        continue
                     return
+                name = action["path"]
                 path = (files if kind == "read" else official).path(name)
                 content = diff_reader(name) if kind == "diff" else path.read_text()
                 output, info = page(content, action.get("start", 1))
                 if info != record.get("page") or output != record.get("result"):
+                    if retry:
+                        continue
                     return
             except (AgentError, ValueError, OSError, TypeError, KeyError):
+                if retry:
+                    continue
                 return
             yield raw
 
 
+def pending_conflict(files, paths):
+    """Locate the first unresolved local hunk, including partial marker removals."""
+    for name in paths:
+        lines = files.path(name).read_text().splitlines()
+        for line, text in enumerate(lines, 1):
+            if re.match(r"^(?:<<<<<<<|=======|>>>>>>>)(?: |$)", text):
+                if not files.editable(name):
+                    raise AgentBlocked(f"Merge conflict in protected file {name}:{line}")
+                return {"path": name, "line": line, "start": max(1, line - 20)}
+    return None
+
+
 def run_agent(root, upstream, task, diff_reader, endpoint, project, transcript, turns=24,
-              responder=None, generation=None, required_observations=None, require_edit=False, previous_transcript=None):
+              responder=None, generation=None, required_observations=None, require_edit=False, previous_transcript=None,
+              conflict_paths=(), retry=False):
     files = Files(root, lambda p: editable(project, p))
     official = Files(upstream, lambda _: False)
-    replay = reusable_reads(previous_transcript, files, official, diff_reader)
+    replay = reusable_reads(previous_transcript, files, official, diff_reader, retry=retry)
+    conflict = pending_conflict(files, conflict_paths)
+    if conflict:
+        require_edit = True
     history = []
     prefix = [{"role": "system", "content": SYSTEM},
               {"role": "user", "content": task[:10000]}]
@@ -266,11 +289,13 @@ def run_agent(root, upstream, task, diff_reader, endpoint, project, transcript, 
         check_budget()
         decision = stalled >= 12 or duplicates >= 2 or turn >= turns - 2
         missing = sorted(required - observed)
-        can_finish = not missing and bool(files.reads) and (not require_edit or edits > 0)
+        can_finish = not conflict and not missing and bool(files.reads) and (not require_edit or edits > 0)
         # Progress pressure must not forbid observations that completion requires.
         recovery_actions = {tool for tool, _ in missing}
         allowed = ((DECISIONS | recovery_actions) if decision else ALL_ACTIONS) - (
             set() if can_finish else {"finish"})
+        if conflict:
+            allowed = {"replace", "block"} if duplicates >= 2 else {"read", "replace", "block"}
         terminal = turn == turns - 1
         if terminal:
             # An edit on the last action cannot be followed by a review. Reserve
@@ -283,6 +308,11 @@ def run_agent(root, upstream, task, diff_reader, endpoint, project, transcript, 
                     "decision_required": decision, "observations": ledger,
                     "missing_observations": missing, "source_edit_required": require_edit,
                     "can_finish": can_finish, "terminal_report_required": terminal}
+        if conflict:
+            progress["repair_local_conflict_first"] = conflict
+            progress["instruction"] = ("Read the local conflict at the indicated start line. "
+                                       "Replace the marked hunk preserving both changes, or block. "
+                                       "The upstream diff does not contain local conflict markers.")
         progress["required_pages"] = [{"action":tool, "path":name,
             "next_start":next((i for i in range(1, coverage[(tool,name)]["total"] + 1)
                                if i not in coverage[(tool,name)]["lines"]), 1)
@@ -293,15 +323,20 @@ def run_agent(root, upstream, task, diff_reader, endpoint, project, transcript, 
         if compacted:
             print(f"Controller: compacted {compacted} old exchanges at context boundary", flush=True)
         started, metrics = time.monotonic(), {}
-        raw = next(replay, None)
+        raw = None if conflict else next(replay, None)
         reused = raw is not None
-        if not reused:
+        directed = bool(conflict and not terminal and conflict["path"] not in files.reads)
+        if directed:
+            raw = json.dumps({"action": "read", "path": conflict["path"], "start": conflict["start"]})
+        elif not reused:
             raw = (responder(endpoint, messages) if responder else
                complete(endpoint, messages, settings=generation, allowed_actions=allowed, metrics=metrics))
         record = {"reused_read":reused, "turn":turn, "response":raw, "timestamp":time.time(),
                   "elapsed_seconds":time.monotonic()-started,
                   "prompt_chars":sum(len(m["content"]) for m in messages),
                   "compacted_exchanges":compacted, **metrics}
+        if directed:
+            record["controller_directed"] = True
         kind, name = "", ""
         result = ""
         try:
@@ -316,7 +351,9 @@ def run_agent(root, upstream, task, diff_reader, endpoint, project, transcript, 
             if kind in {"read", "upstream", "diff", "replace"}:
                 source = official if kind in {"upstream", "diff"} else files
                 name = source.path(name).relative_to(source.root).as_posix()
-            if decision and kind not in DECISIONS and (kind, name) not in missing:
+            if conflict and (kind not in allowed or (kind != "block" and name != conflict["path"])):
+                raise AgentError(f"Resolve local conflict first: {conflict}")
+            if not conflict and decision and kind not in DECISIONS and (kind, name) not in missing:
                 raise AgentError("Decision required: complete a missing required observation, "
                                  "replace, finish the review, or block with a specific reason")
             if kind == "finish":
@@ -353,6 +390,11 @@ def run_agent(root, upstream, task, diff_reader, endpoint, project, transcript, 
             else:
                 raise AgentError("Unknown action")
             if kind == "replace":
+                conflict = pending_conflict(files, conflict_paths)
+                if conflict:
+                    result += f" Unresolved local conflict: {conflict}"
+                elif name in conflict_paths:
+                    result += " No conflict markers remain. Complete the required review."
                 stalled, duplicates = 0, 0
                 edits += 1
                 ledger.append({"turn": turn + 1, "action": kind, "path": name[:200], "result": "edited"})

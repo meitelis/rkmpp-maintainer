@@ -159,6 +159,31 @@ def verify_immich_contracts(root, target):
             raise RuntimeError("Immich release contract disagrees with target in " + path)
 
 
+def reconcile_segment_options(text, before, after):
+    """Port the upstream timecode fix to the fork's conditional MOV flags."""
+    flags = "movflags=+frag_discont+negative_cts_offsets"
+    option = '\t\t"-hls_segment_options", '
+    old = option + '"' + flags + ':use_editlist=0",'
+    new = option + '"' + flags + ':use_editlist=0:write_tmcd=off",'
+    local = option + "segmentOptions,"
+    suffix = '\tsegmentOptions += ":use_editlist=0"'
+    # Only resolve this exact one-line upstream delta and known fork layout.
+    # Leave any other collision visible for explicit repair and validation.
+    if (before.splitlines().count(old) != 1 or after.splitlines().count(new) != 1
+            or text.count('"-hls_segment_options"') != 2
+            or text.count(suffix + "\n") != 1
+            or text.count("segmentOptions") != 4
+            or '\tsegmentOptions := "' + flags + '"\n' not in text
+            or '\t\tsegmentOptions += "+skip_sidx"\n' not in text):
+        return text
+    hunk = (r"^<<<<<<< [^\n]+\n" + re.escape(local) + r"\n=======\n"
+            + re.escape(new) + r"\n>>>>>>> [^\n]+$")
+    merged, count = re.subn(hunk, lambda _: local, text, flags=re.M)
+    if count != 1 or re.search(r"^(?:<<<<<<< |>>>>>>> |=======$)", merged, re.M):
+        return text
+    return merged.replace(suffix + "\n", '\tsegmentOptions += ":use_editlist=0:write_tmcd=off"\n', 1)
+
+
 def reconcile(project, root, upstream, old, new, old_ref, new_ref):
     """Try three-way source merges, then synchronize known version/pin contracts."""
     root, upstream = Path(root), Path(upstream)
@@ -201,6 +226,15 @@ def reconcile(project, root, upstream, old, new, old_ref, new_ref):
             try:
                 command(["git", "merge-file", str(target), str(base), str(other)], timeout=30)
             except RuntimeError:
+                merged = target.read_text()
+                if not re.search(r"^<<<<<<< ", merged, re.M):
+                    raise
+                if project == "memories" and name == "go-vod/ffmpeg/args.go":
+                    fixed = reconcile_segment_options(merged, before, after)
+                    if fixed != merged:
+                        target.write_text(fixed)
+                        print("Merged upstream write_tmcd=off with fork segmentOptions", flush=True)
+                        continue
                 notes.append("Resolve upstream merge conflict: " + relative)
     sync_contracts(project, root, old, new, old_go, new_go)
     if project == "memories":

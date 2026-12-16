@@ -183,6 +183,8 @@ def run_job(project, config, workspace, target, base_ref="main", source_version=
             task += "\nRead upstream files/diffs to verify player and protocol compatibility. "
             task += "Build commands, workflows and tests are protected. Report blockers instead of bypassing them."
             task += verified_lessons(workspace, project)
+            marker = "Resolve upstream merge conflict: "
+            conflicts = [note[len(marker):] for note in notes if note.startswith(marker)]
             errors = ""
             tag = "local/" + project + "-rkmpp:candidate-" + target + "-" + job.name[-8:]
             rounds = 1 if no_agent else config["repair_rounds"]
@@ -196,14 +198,21 @@ def run_job(project, config, workspace, target, base_ref="main", source_version=
                     with docker.model(profile=model_profile,
                                       metrics_path=job / f"model-runtime-{attempt}.json") as endpoint:
                         record_runtime(job, docker)
+                        previous = None
+                        if attempt:
+                            previous = job / f"agent-{attempt - 1}.jsonl"
+                        elif result["kind"] == "release-candidate":
+                            previous = previous_review(job, project, target)
+                        # Put the diagnostic first so a long release list cannot truncate it.
+                        retry_task = ("Repair the last failure before resubmitting:\n" + errors[-6000:]
+                                      + "\n" + task) if errors else task
                         review = run_agent(root, upstream,
-                            task + "\nLast failure (repair before resubmitting):\n" + errors[-10000:],
+                            retry_task,
                             lambda p: git(upstream, "diff", "base", "target", "--", p), endpoint,
                             project, job / f"agent-{attempt}.jsonl", turns=config["agent_turns"],
                             generation=settings(config, model_profile)[2],
                             required_observations=review_targets(project, root, changes),
-                            previous_transcript=previous_review(job, project, target)
-                            if attempt == 0 and result["kind"] == "release-candidate" else None)
+                            previous_transcript=previous, retry=attempt > 0, conflict_paths=conflicts)
                         result["agent_review"] = review
                         save_json(job / f"agent-review-{attempt}.json", review)
                         save_json(job / "agent-review.json", review)
