@@ -18,8 +18,10 @@ RUN g++ -O2 -std=c++17 -I/src/ggml/src/ggml-rknpu2/libs/include \
 # the RKNN ggml backend. This is essential: -ngl 0 still initializes RKNN
 # when the backend is compiled in on this pinned fork.
 ARG LLAMA_RKNPU2=ON
+ARG GGML_NATIVE=ON
 RUN case "$LLAMA_RKNPU2" in ON|OFF) ;; *) exit 1;; esac \
     && cmake -S /src -B /src/build -DLLAMA_RKNPU2="$LLAMA_RKNPU2" \
+    -DGGML_NATIVE="$GGML_NATIVE" \
     -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_UI=OFF -DLLAMA_USE_PREBUILT_UI=OFF \
     -DLLAMA_BUILD_APP=OFF -DCMAKE_BUILD_TYPE=Release \
     && cmake --build /src/build -j 3 --target llama-server
