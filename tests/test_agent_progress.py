@@ -2,11 +2,13 @@ import io
 import json
 import tempfile
 import unittest
+import urllib.error
 from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
 from agent import AgentBlocked, AgentError, complete, run_agent
+from limits import BudgetExceeded
 
 
 class ProgressTests(unittest.TestCase):
@@ -174,6 +176,77 @@ class ProgressTests(unittest.TestCase):
         self.assertTrue(self.progress()["decision_required"])
         self.assertEqual([x["action"] for x in self.progress()["observations"]
                           if x["result"] == "duplicate"], ["list", "diff"])
+
+    def test_immich_replay_requires_decision_and_recovers_timeout_in_place(self):
+        overlay = "overlays/server/src/controllers/video-stream.controller.ts"
+        (self.root / overlay).parent.mkdir(parents=True)
+        (self.root / overlay).write_text("line\n" * 168)
+        (self.root / "upstream.json").write_text("{}")
+        paths = ["server/src/repositories/" + n + ".repository.ts" for n in ("metadata", "telemetry")]
+        for path in paths:
+            (self.root / path).parent.mkdir(parents=True, exist_ok=True)
+            (self.root / path).write_text("upstream\n" * 158)
+        reads = [dict(action=kind, path=p) for kind in ("upstream", "diff") for p in paths]
+        reads.extend(dict(action="read", path=overlay, start=i) for i in (1, 80, 159))
+        reads.append(dict(action="read", path="upstream.json"))
+        self.run_actions(reads + [reads[0], {"action":"finish", "summary":"Reviewed"}])
+        previous = self.root / "agent.jsonl"
+        trace = self.root / "retry.jsonl"
+        finish = json.dumps(dict(action="finish", summary="Reviewed", review_complete=True, blockers=[]))
+        settings = {"max_tokens":4096}
+        with patch("agent.complete", side_effect=[TimeoutError(), finish]) as send:
+            result = run_agent(self.root, self.root, "upgrade", lambda _: "upstream diff",
+                "local", "immich", trace, turns=48, generation=settings, previous_transcript=previous,
+                required_observations={"read":[overlay, "upstream.json"], "diff":paths})
+        first, retry = send.call_args_list
+        for call in (first, retry):
+            self.assertEqual(call.kwargs["allowed_actions"], {"finish", "replace", "block"})
+            self.assertIn("168: line", str(call.args[1]))
+        self.assertEqual(first.args[1][:-1], retry.args[1][:-1])
+        self.assertEqual(first.kwargs["settings"]["max_tokens"], 1536)
+        self.assertEqual(retry.kwargs["settings"]["max_tokens"], 1024)
+        self.assertEqual(settings["max_tokens"], 4096)
+        records = [json.loads(row) for row in trace.read_text().splitlines()]
+        self.assertEqual([r["reused_read"] for r in records], [True] * 8 + [False])
+        self.assertEqual(records[-1]["retried_response"], "timed out")
+        self.assertTrue(result["review_complete"])
+
+    def test_repeated_page_advances_to_first_missing_required_line(self):
+        name = "go-vod/source.go"
+        self.source.write_text("source\n" * 79 + "tail")
+        read = dict(action="read", path=name)
+        self.run_actions([read, read, dict(action="finish", summary="Reviewed tail")],
+                         required_observations={"read":[name]})
+        self.assertIn("80: tail", self.calls[-1][-2]["content"])
+        self.assertEqual(self.progress()["missing_observations"], [])
+
+    def test_retry_budget_is_shared_across_turns_and_deadlines_win(self):
+        read = json.dumps(dict(action="read", path="go-vod/source.go"))
+        for responses, expected, calls in [
+                ([TimeoutError(), TimeoutError()], AgentError, 2),
+                ([urllib.error.URLError(TimeoutError()), read, TimeoutError()], AgentError, 3),
+                ([BudgetExceeded("deadline")], BudgetExceeded, 1),
+                ([urllib.error.URLError("connection refused")], urllib.error.URLError, 1)]:
+            with self.subTest(responses=responses), patch("agent.complete", side_effect=responses) as send:
+                with self.assertRaises(expected):
+                    run_agent(self.root, self.root, "review", lambda _: "", "local",
+                              "immich", self.root / "attempt")
+                self.assertEqual(send.call_count, calls)
+
+    def test_truncated_edit_is_discarded_and_cannot_bypass_review(self):
+        def response(action, reason):
+            return io.BytesIO(json.dumps({"choices":[{"finish_reason":reason,
+                "message":{"content":json.dumps(action)}}]}).encode())
+        name = "go-vod/source.go"
+        with patch("agent.urllib.request.urlopen", side_effect=[
+                response(dict(action="read", path=name), "stop"),
+                response(dict(action="replace", path=name, old="old", new="new"), "length"),
+                response(dict(action="block", reason="Needs review"), "stop")]) as send:
+            with self.assertRaisesRegex(AgentBlocked, "Needs review"):
+                run_agent(self.root, self.root, "review", lambda _: "", "http://local",
+                          "memories", self.root / "trace", required_observations={"read":[name]})
+        self.assertEqual(send.call_count, 3)
+        self.assertEqual(self.source.read_text(), "return old\n")
 
 
 if __name__ == "__main__":

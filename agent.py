@@ -3,6 +3,7 @@ import hashlib
 import json
 import re
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 from limits import bounded_timeout, check_budget
@@ -69,6 +70,10 @@ class AgentError(RuntimeError):
 
 
 class AgentBlocked(AgentError):
+    pass
+
+
+class ResponseTruncated(AgentError):
     pass
 
 
@@ -203,7 +208,7 @@ def complete(endpoint, messages, timeout=1800, settings=None, allowed_actions=No
             metrics[field] = {k:v for k,v in value.items() if isinstance(v,(int,float))} if isinstance(value,dict) else None
         metrics["finish_reason"] = choice.get("finish_reason")
     if choice.get("finish_reason") == "length":
-        raise AgentError("Model response was truncated")
+        raise ResponseTruncated("Model response was truncated")
     content = choice["message"].get("content")
     if not isinstance(content, str) or not content.strip():
         raise AgentError("Model returned no action text; reasoning alone is not an edit")
@@ -211,6 +216,36 @@ def complete(endpoint, messages, timeout=1800, settings=None, allowed_actions=No
     if content.lstrip().startswith(("<think>", "</think>")):
         raise AgentError("Unparsed reasoning in action text; check the server reasoning format")
     return content
+
+
+def request_action(endpoint, messages, generation, allowed, metrics, *, decision, may_retry):
+    """Retry an unfinished generation in place. Never apply partial output."""
+    settings = dict(generation or {})
+    if decision:
+        # The RK3588 produced only 2640 tokens before the 1800s timeout.
+        settings["max_tokens"] = min(1536, settings.get("max_tokens", 4096))
+    for attempt in range(2):
+        check_budget()
+        try:
+            return complete(endpoint, messages, settings=settings,
+                            allowed_actions=allowed, metrics=metrics)
+        except (TimeoutError, urllib.error.URLError, ResponseTruncated) as exc:
+            if isinstance(exc, urllib.error.URLError) and not isinstance(exc.reason, TimeoutError):
+                raise
+            cause = "truncated" if isinstance(exc, ResponseTruncated) else "timed out"
+            if attempt or not may_retry:
+                raise AgentError(f"Model response {cause}; review retry exhausted") from exc
+        check_budget()
+        print(f"Controller: model response {cause}; retrying this turn once", flush=True)
+        metrics.clear()
+        metrics["retried_response"] = cause
+        settings = {**settings, "temperature": 0.1,
+                    "max_tokens": min(1024, settings.get("max_tokens", 4096))}
+        # Preserve the reviewed pages, action schema, and all outstanding obligations.
+        hint = (f"Last response {cause}. Return one concise JSON action. "
+                "Use a small exact edit or a short report. Block if uncertain.\n")
+        if sum(len(m["content"]) for m in messages) + len(hint) <= MAX_PROMPT_CHARS:
+            messages = [*messages[:-1], {**messages[-1], "content": hint + messages[-1]["content"]}]
 
 
 def reusable_reads(transcript, files, official, diff_reader, *, retry=False):
@@ -285,11 +320,15 @@ def run_agent(root, upstream, task, diff_reader, endpoint, project, transcript, 
     if minimum > turns:
         raise AgentBlocked(f"Required review needs at least {minimum} actions; budget is {turns}")
     stalled, duplicates, edits = 0, 0, 0
+    may_retry = True
     for turn in range(turns):
         check_budget()
-        decision = stalled >= 12 or duplicates >= 2 or turn >= turns - 2
         missing = sorted(required - observed)
         can_finish = not conflict and not missing and bool(files.reads) and (not require_edit or edits > 0)
+        # Once the release checklist is covered, stop exploratory reads. Repair
+        # rounds may still need to locate the source implicated by a failed check.
+        reviewed = bool(required) and can_finish and not retry
+        decision = reviewed or stalled >= 12 or duplicates >= 2 or turn >= turns - 2
         # Progress pressure must not forbid observations that completion requires.
         recovery_actions = {tool for tool, _ in missing}
         allowed = ((DECISIONS | recovery_actions) if decision else ALL_ACTIONS) - (
@@ -308,6 +347,10 @@ def run_agent(root, upstream, task, diff_reader, endpoint, project, transcript, 
                     "decision_required": decision, "observations": ledger,
                     "missing_observations": missing, "source_edit_required": require_edit,
                     "can_finish": can_finish, "terminal_report_required": terminal}
+        if reviewed:
+            progress["instruction"] = ("All required pages are covered. Return one concise JSON action: "
+                                       "finish only a complete review, replace a small exact hunk, "
+                                       "or block with a specific unresolved issue.")
         if conflict:
             progress["repair_local_conflict_first"] = conflict
             progress["instruction"] = ("Read the local conflict at the indicated start line. "
@@ -323,14 +366,26 @@ def run_agent(root, upstream, task, diff_reader, endpoint, project, transcript, 
         if compacted:
             print(f"Controller: compacted {compacted} old exchanges at context boundary", flush=True)
         started, metrics = time.monotonic(), {}
+        if reviewed or terminal:
+            replay.close()
         raw = None if conflict else next(replay, None)
         reused = raw is not None
         directed = bool(conflict and not terminal and conflict["path"] not in files.reads)
         if directed:
             raw = json.dumps({"action": "read", "path": conflict["path"], "start": conflict["start"]})
+        elif (not reused and not conflict and not terminal and missing and ledger
+              and ledger[-1]["result"] == "duplicate"):
+            # A repeated first page cannot displace the next required page.
+            target = progress["required_pages"][0]
+            raw = json.dumps({"action": target["action"], "path": target["path"],
+                              "start": target["next_start"]})
+            directed = True
         elif not reused:
             raw = (responder(endpoint, messages) if responder else
-               complete(endpoint, messages, settings=generation, allowed_actions=allowed, metrics=metrics))
+                   request_action(endpoint, messages, generation, allowed, metrics,
+                                  decision=decision, may_retry=may_retry))
+            if "retried_response" in metrics:
+                may_retry = False
         record = {"reused_read":reused, "turn":turn, "response":raw, "timestamp":time.time(),
                   "elapsed_seconds":time.monotonic()-started,
                   "prompt_chars":sum(len(m["content"]) for m in messages),
