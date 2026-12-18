@@ -3,3 +3,4 @@ builder
 .env
 .git
 __pycache__
+.memories-stage
