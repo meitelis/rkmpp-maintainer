@@ -188,10 +188,21 @@ def editable(project, name):
     return name.startswith(prefixes)
 
 
-def complete(endpoint, messages, timeout=1800, settings=None, allowed_actions=None, metrics=None):
+def complete(endpoint, messages, timeout=1800, settings=None, allowed_actions=None, metrics=None,
+             edit_paths=None):
     # Generation settings never replace the action schema or conversation.
-    schema = SCHEMA if allowed_actions is None else {"oneOf": [
-        item for item in SCHEMA["oneOf"] if item["properties"]["action"]["const"] in allowed_actions]}
+    choices = []
+    for item in SCHEMA["oneOf"]:
+        props = item["properties"]
+        kind = props["action"]["const"]
+        if allowed_actions is not None and kind not in allowed_actions:
+            continue
+        if kind == "replace" and edit_paths is not None:
+            if not edit_paths:
+                continue
+            item = {**item, "properties": {**props, "path": {"type": "string", "enum": sorted(edit_paths)}}}
+        choices.append(item)
+    schema = {"oneOf": choices}
     payload = {"temperature": 0.6, "max_tokens": 4096, **(settings or {}),
                "model": "local-maintainer", "messages": messages,
                "response_format": {"type": "json_object", "schema": schema}}
@@ -218,7 +229,7 @@ def complete(endpoint, messages, timeout=1800, settings=None, allowed_actions=No
     return content
 
 
-def request_action(endpoint, messages, generation, allowed, metrics, *, decision, may_retry):
+def request_action(endpoint, messages, generation, allowed, metrics, *, decision, may_retry, edit_paths):
     """Retry an unfinished generation in place. Never apply partial output."""
     settings = dict(generation or {})
     if decision:
@@ -227,7 +238,7 @@ def request_action(endpoint, messages, generation, allowed, metrics, *, decision
     for attempt in range(2):
         check_budget()
         try:
-            return complete(endpoint, messages, settings=settings,
+            return complete(endpoint, messages, settings=settings, edit_paths=edit_paths,
                             allowed_actions=allowed, metrics=metrics)
         except (TimeoutError, urllib.error.URLError, ResponseTruncated) as exc:
             if isinstance(exc, urllib.error.URLError) and not isinstance(exc.reason, TimeoutError):
@@ -320,6 +331,7 @@ def run_agent(root, upstream, task, diff_reader, endpoint, project, transcript, 
     if minimum > turns:
         raise AgentBlocked(f"Required review needs at least {minimum} actions; budget is {turns}")
     stalled, duplicates, edits = 0, 0, 0
+    rejected_edits = 0
     may_retry = True
     for turn in range(turns):
         check_budget()
@@ -335,11 +347,17 @@ def run_agent(root, upstream, task, diff_reader, endpoint, project, transcript, 
             set() if can_finish else {"finish"})
         if conflict:
             allowed = {"replace", "block"} if duplicates >= 2 else {"read", "replace", "block"}
-        terminal = turn == turns - 1
+        edit_paths = {name for name in files.reads if files.editable(name)}
+        if conflict:
+            edit_paths.intersection_update({conflict["path"]})
+        if not edit_paths:
+            allowed = allowed - {"replace"}
+        terminal = turn == turns - 1 or rejected_edits >= 2
         if terminal:
             # An edit on the last action cannot be followed by a review. Reserve
             # this action for a completed report or an explicit failure instead.
             allowed = {"finish", "block"} if can_finish else {"block"}
+            decision = True
         if decision:
             print(f"Controller: decision required; {turns - turn} turns remaining, {edits} source edits", flush=True)
         # Retain the exact previous request bytes for KV-cache reuse.
@@ -347,15 +365,22 @@ def run_agent(root, upstream, task, diff_reader, endpoint, project, transcript, 
                     "decision_required": decision, "observations": ledger,
                     "missing_observations": missing, "source_edit_required": require_edit,
                     "can_finish": can_finish, "terminal_report_required": terminal}
+        if "replace" in allowed:
+            progress["editable_local_paths"] = sorted(edit_paths)
         if reviewed:
-            progress["instruction"] = ("All required pages are covered. Return one concise JSON action: "
-                                       "finish only a complete review, replace a small exact hunk, "
-                                       "or block with a specific unresolved issue.")
+            progress["instruction"] = ("Required pages covered. Upstream changes are already in the target. "
+                                       "Do not copy them into the fork. Only edit a listed local file if a "
+                                       "compatibility fix is needed. If compatible, finish with a brief reason. "
+                                       "Otherwise block with the specific incompatibility.")
         if conflict:
             progress["repair_local_conflict_first"] = conflict
             progress["instruction"] = ("Read the local conflict at the indicated start line. "
                                        "Replace the marked hunk preserving both changes, or block. "
                                        "The upstream diff does not contain local conflict markers.")
+        if terminal:
+            progress["instruction"] = ("No more edits. Block with a specific reason." if not can_finish else
+                                       "No more edits. Block for any unresolved problem. Finish only if "
+                                       "the review is complete and no further changes are needed.")
         progress["required_pages"] = [{"action":tool, "path":name,
             "next_start":next((i for i in range(1, coverage[(tool,name)]["total"] + 1)
                                if i not in coverage[(tool,name)]["lines"]), 1)
@@ -383,7 +408,7 @@ def run_agent(root, upstream, task, diff_reader, endpoint, project, transcript, 
         elif not reused:
             raw = (responder(endpoint, messages) if responder else
                    request_action(endpoint, messages, generation, allowed, metrics,
-                                  decision=decision, may_retry=may_retry))
+                                  decision=decision, may_retry=may_retry, edit_paths=edit_paths))
             if "retried_response" in metrics:
                 may_retry = False
         record = {"reused_read":reused, "turn":turn, "response":raw, "timestamp":time.time(),
@@ -400,6 +425,8 @@ def run_agent(root, upstream, task, diff_reader, endpoint, project, transcript, 
                 raise AgentError("Expected a JSON action object")
             kind, name = action["action"], action.get("path", "")
             print(f"Agent turn {turn+1}: {kind} {name}", flush=True)
+            if rejected_edits >= 2 and kind not in allowed:
+                raise AgentBlocked("Model ignored the final decision after two rejected edits")
             if terminal and kind not in allowed:
                 raise AgentError("Decision required on final turn: finish a completed review or report a specific blocker")
             # Canonicalize before enforcing the recovery allowance or caching.
@@ -441,6 +468,9 @@ def run_agent(root, upstream, task, diff_reader, endpoint, project, transcript, 
                 official.path(name)
                 result, official.last_page = page(diff_reader(name), start)
             elif kind == "replace":
+                if name not in edit_paths:
+                    raise AgentError("Not a read, editable local path. Upstream files are read-only. "
+                                     "Use only editable_local_paths, or report a blocker.")
                 result = files.replace(name, action.get("old"), action.get("new"))
             else:
                 raise AgentError("Unknown action")
@@ -450,7 +480,7 @@ def run_agent(root, upstream, task, diff_reader, endpoint, project, transcript, 
                     result += f" Unresolved local conflict: {conflict}"
                 elif name in conflict_paths:
                     result += " No conflict markers remain. Complete the required review."
-                stalled, duplicates = 0, 0
+                stalled, duplicates, rejected_edits = 0, 0, 0
                 edits += 1
                 ledger.append({"turn": turn + 1, "action": kind, "path": name[:200], "result": "edited"})
             else:
@@ -490,6 +520,11 @@ def run_agent(root, upstream, task, diff_reader, endpoint, project, transcript, 
             stalled += 1
             result = f"Tool error: {error}"
             record["tool_error"] = str(error)
+            if kind == "replace":
+                rejected_edits += 1
+                print(f"Controller: rejected edit {rejected_edits}/2: {error}", flush=True)
+            if terminal and rejected_edits >= 2:
+                raise AgentBlocked("Invalid final report after repeated rejected edits") from error
             if kind == "read" and name.startswith("upstream/") and (
                     "upstream", name[len("upstream/"):]) in missing:
                 result += "\nUse the upstream tool, not a local upstream/ prefix: " + json.dumps({
@@ -498,7 +533,10 @@ def run_agent(root, upstream, task, diff_reader, endpoint, project, transcript, 
             record["result"] = result
             with Path(transcript).open("a") as log:
                 log.write(json.dumps(record) + "\n")
-        # Retain the exact progress message and the following action/result.
+        # Replayed turns never sent a prompt. Keep their full verified pages
+        # and actions, but avoid prefilling a growing copy of each stale ledger.
+        if reused:
+            progress_message = {"role": "user", "content": "Revalidated read from earlier attempt:"}
         history.extend([progress_message, {"role": "assistant", "content": raw[:16000]},
                         {"role": "user", "content": result}])
     raise AgentError("Agent turn limit reached without a completed review or specific blocker; checks were not run")

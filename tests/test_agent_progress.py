@@ -201,7 +201,9 @@ class ProgressTests(unittest.TestCase):
         first, retry = send.call_args_list
         for call in (first, retry):
             self.assertEqual(call.kwargs["allowed_actions"], {"finish", "replace", "block"})
+            self.assertEqual(call.kwargs["edit_paths"], {overlay})
             self.assertIn("168: line", str(call.args[1]))
+            self.assertEqual(sum("Controller progress" in m["content"] for m in call.args[1]), 1)
         self.assertEqual(first.args[1][:-1], retry.args[1][:-1])
         self.assertEqual(first.kwargs["settings"]["max_tokens"], 1536)
         self.assertEqual(retry.kwargs["settings"]["max_tokens"], 1024)
@@ -210,6 +212,48 @@ class ProgressTests(unittest.TestCase):
         self.assertEqual([r["reused_read"] for r in records], [True] * 8 + [False])
         self.assertEqual(records[-1]["retried_response"], "timed out")
         self.assertTrue(result["review_complete"])
+
+    def test_real_request_grammar_lists_only_local_read_targets(self):
+        overlay = "overlays/server/controller.ts"
+        (self.root / overlay).parent.mkdir(parents=True)
+        (self.root / overlay).write_text("before")
+        (self.root / "upstream.json").write_text("{}")
+        actions = [dict(action="upstream", path="go-vod/source.go"),
+                   dict(action="read", path="upstream.json"), dict(action="read", path=overlay),
+                   dict(action="replace", path=overlay, old="before", new="after"),
+                   dict(action="finish", summary="Local change", review_complete=True, blockers=[])]
+        replies = [io.BytesIO(json.dumps({"choices":[{"finish_reason":"stop",
+                   "message":{"content":json.dumps(a)}}]}).encode()) for a in actions]
+        with patch("agent.urllib.request.urlopen", side_effect=replies) as send:
+            run_agent(self.root, self.root, "upgrade", lambda _: "", "http://local",
+                      "immich", self.root / "trace")
+        for i, call in enumerate(send.call_args_list):
+            choices = json.loads(call.args[0].data)["response_format"]["schema"]["oneOf"]
+            paths = [s["properties"]["path"] for s in choices
+                     if s["properties"]["action"]["const"] == "replace"]
+            self.assertEqual(paths, [] if i < 3 else [{"type":"string", "enum":[overlay]}])
+        self.assertEqual((self.root / overlay).read_text(), "after")
+
+    def test_immich_upstream_edit_loop_stops_even_if_server_ignores_schema(self):
+        bad = dict(action="replace", path="server/src/repositories/metadata.repository.ts",
+                   old="before", new="after")
+        replies = [json.dumps(a) for a in [dict(action="read", path="go-vod/source.go")] + [bad]*22]
+        with patch("agent.complete", side_effect=replies) as send:
+            with self.assertRaisesRegex(AgentBlocked, "two rejected edits"):
+                run_agent(self.root, self.root, "review", lambda _: "", "local",
+                          "immich", self.root / "trace", turns=48)
+        self.assertEqual(send.call_count, 4)
+        self.assertEqual(send.call_args.kwargs["allowed_actions"], {"finish", "block"})
+        self.assertFalse((self.root / bad["path"]).exists())
+
+    def test_failed_required_edits_cannot_be_approved(self):
+        name = "go-vod/source.go"
+        bad = dict(action="replace", path=name, old="absent", new="after")
+        with self.assertRaisesRegex(AgentBlocked, "two rejected edits"):
+            self.run_actions([dict(action="read", path=name), bad, bad,
+                              dict(action="finish", summary="done")], require_edit=True)
+        self.assertFalse(self.progress()["can_finish"])
+        self.assertEqual(self.source.read_text(), "return old\n")
 
     def test_repeated_page_advances_to_first_missing_required_line(self):
         name = "go-vod/source.go"

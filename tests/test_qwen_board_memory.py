@@ -32,6 +32,10 @@ class QwenBoardMemoryTests(unittest.TestCase):
         self.assertEqual(memory_bytes(self.runtime["memory"]) + GIB, 19 * GIB)
         self.assertLess(self.spec["bytes"] + 1536 * 1024**2, memory_bytes(self.runtime["memory"]))
 
+    def test_coding_keeps_only_the_active_slot_under_the_memory_limit(self):
+        self.assertEqual(self.runtime["cache_ram"], 0)
+        self.assertEqual(self.runtime["context_checkpoints"], 0)
+
     def test_preflight_allows_exactly_model_plus_reserve(self):
         meminfo = f"MemAvailable: {19 * GIB // 1024} kB\n"
         with patch("pathlib.Path.read_text", return_value=meminfo):
