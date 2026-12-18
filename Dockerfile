@@ -3,7 +3,7 @@ RUN apk add --no-cache python3 git ca-certificates bash tzdata findutils
 WORKDIR /opt/maintainer
 COPY *.py config.json portainer-stack.yml Dockerfile.rknpu2 Dockerfile.executor rknpu_probe.cpp ./
 COPY tests ./tests
-RUN python3 -m unittest discover -s tests -v
+RUN --mount=type=bind,source=scripts,target=/opt/maintainer/scripts,readonly python3 -m unittest discover -s tests -v
 ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
 ENTRYPOINT ["python3", "/opt/maintainer/maintainer.py"]
 CMD ["check"]
