@@ -202,6 +202,8 @@ class ProgressTests(unittest.TestCase):
         for call in (first, retry):
             self.assertEqual(call.kwargs["allowed_actions"], {"finish", "replace", "block"})
             self.assertEqual(call.kwargs["edit_paths"], {overlay})
+            self.assertIn('"changed_files_overridden_by_fork": []', call.args[1][-1]["content"])
+            self.assertIn("No change needed is a successful review", call.args[1][-1]["content"])
             self.assertIn("168: line", str(call.args[1]))
             self.assertEqual(sum("Controller progress" in m["content"] for m in call.args[1]), 1)
         self.assertEqual(first.args[1][:-1], retry.args[1][:-1])
@@ -212,6 +214,20 @@ class ProgressTests(unittest.TestCase):
         self.assertEqual([r["reused_read"] for r in records], [True] * 8 + [False])
         self.assertEqual(records[-1]["retried_response"], "timed out")
         self.assertTrue(result["review_complete"])
+
+    def test_overridden_files_are_identified_and_a_block_is_never_an_approval(self):
+        name = "server/src/utils/media.ts"
+        local = "overlays/" + name
+        (self.root / local).parent.mkdir(parents=True)
+        (self.root / local).write_text("local")
+        replies = [dict(action="diff", path=name), dict(action="read", path=local),
+                   dict(action="block", reason="No further action is required for these files.")]
+        with patch("agent.complete", side_effect=[json.dumps(x) for x in replies]) as send:
+            with self.assertRaisesRegex(AgentBlocked, "No further action"):
+                run_agent(self.root, self.root, "upgrade", lambda _: "changed", "local",
+                          "immich", self.root / "trace", required_observations={"diff":[name],"read":[local]})
+        progress = json.loads(send.call_args.args[1][-1]["content"].split("\n", 1)[1])
+        self.assertEqual(progress["changed_files_overridden_by_fork"], [name])
 
     def test_real_request_grammar_lists_only_local_read_targets(self):
         overlay = "overlays/server/controller.ts"

@@ -368,10 +368,21 @@ def run_agent(root, upstream, task, diff_reader, endpoint, project, transcript, 
         if "replace" in allowed:
             progress["editable_local_paths"] = sorted(edit_paths)
         if reviewed:
-            progress["instruction"] = ("Required pages covered. Upstream changes are already in the target. "
-                                       "Do not copy them into the fork. Only edit a listed local file if a "
-                                       "compatibility fix is needed. If compatible, finish with a brief reason. "
-                                       "Otherwise block with the specific incompatibility.")
+            if project == "immich":
+                # The build checks out the pinned upstream tree, then copies
+                # overlays/ over it. A diff alone does not imply a fork edit.
+                changed = sorted(name for kind, name in required if kind == "diff")
+                progress["changed_files_overridden_by_fork"] = [
+                    name for name in changed if files.path("overlays/" + name).is_file()]
+                progress["build_layout"] = ("Immich builds the pinned official release with local overlays/ "
+                                            "copied on top. Other files retain their upstream changes.")
+            progress["instruction"] = (
+                "Assess the complete integration, including the player, streaming and hardware paths. "
+                "If the release is compatible and needs no further edits, return action finish, "
+                "review_complete true, blockers [], and a short summary explaining why. "
+                "No change needed is a successful review, never a blocker. "
+                "Use replace only for an exact local compatibility fix. "
+                "Use block only for a specific unresolved issue that prevents proceeding.")
         if conflict:
             progress["repair_local_conflict_first"] = conflict
             progress["instruction"] = ("Read the local conflict at the indicated start line. "
