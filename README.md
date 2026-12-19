@@ -95,6 +95,12 @@ releases have bounded cooldown/retries; unexpected GitHub errors back off
 rather than restarting the container repeatedly. Daily wake-ups account
 for Irish daylight-saving changes.
 
+An idle check reports the specific busy resources and the RAM shortfall in
+bytes. If the required file observations alone exceed the action budget, the
+watcher records `manual-integration-required` before loading the model.
+It checks again when the fork's main commit, release or review budget changes.
+The full review, build and hardware checks still apply.
+
 The two-container stack defaults to **release watching enabled** and
 **automatic PR publication disabled**. Use `RELEASE_WATCH_ENABLED=false` to
 pause watching; older Portainer `AUTO_UPDATE=false` values are deliberately

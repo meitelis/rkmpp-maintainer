@@ -72,9 +72,15 @@ def host_idle(config, profile="coding"):
     _, runtime, _ = settings(config, profile)
     required = memory_bytes(runtime.get("memory", "12g")) + rule.get("memory_headroom_bytes",1024**3)
     available = memory.get("MemAvailable", 0)
-    allowed = (busy <= rule.get("max_cpu_percent",25) and load <= rule.get("max_load_per_core",0.3)
-               and available >= required)
-    return {"allowed":allowed, "reason":"host idle" if allowed else "host busy or memory reserved",
+    blocked = []
+    if not busy <= rule.get("max_cpu_percent",25):
+        blocked.append("cpu")
+    if not load <= rule.get("max_load_per_core",0.3):
+        blocked.append("load")
+    if available < required:
+        blocked.append("memory")
+    return {"allowed":not blocked, "reason":"host idle" if not blocked else "waiting for " + ", ".join(blocked),
+            "memory_shortfall_bytes":max(0, required - available),
             "cpu_busy_percent":round(busy,2), "load_per_core":round(load,3),
             "available_memory_bytes":available, "required_memory_bytes":required}
 

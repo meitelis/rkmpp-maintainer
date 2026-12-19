@@ -70,4 +70,6 @@ class QwenBoardMemoryTests(unittest.TestCase):
              patch("schedule.Path.read_text", return_value=meminfo):
             result = host_idle(self.config)
         self.assertFalse(result["allowed"])
+        self.assertEqual(result["reason"], "waiting for memory")
+        self.assertEqual(result["memory_shortfall_bytes"], 1024)
         self.assertEqual(result["required_memory_bytes"], ADMISSION)

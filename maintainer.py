@@ -152,6 +152,11 @@ def review_targets(project, root, changes):
     return {"read":list(dict.fromkeys(local)), "diff":list(dict.fromkeys([*paths, *runtime]))}
 
 
+def review_floor(targets):
+    """Each distinct required file/tool pair needs at least one action, plus finish."""
+    return 1 + sum(len(set(paths)) for paths in targets.values())
+
+
 def previous_review(job, project, target):
     try:
         release = (job / "release.json").read_bytes()
@@ -214,6 +219,15 @@ def run_job(project, config, workspace, target, base_ref="main", source_version=
                         "Finish when the source review is complete. Do not edit files. " + " ".join(notes))
             marker = "Resolve upstream merge conflict: "
             conflicts = [note[len(marker):] for note in notes if note.startswith(marker)]
+            # The agent also checks page counts. Reject even the single-page
+            # lower bound here, before allocating the model's memory.
+            if not no_agent and review_floor(targets) > config["agent_turns"]:
+                result["review_hold"] = {"fork_base": git(root, "rev-parse", "HEAD"),
+                                         "turns": config["agent_turns"],
+                                         "minimum": review_floor(targets)}
+                raise RuntimeError(f"Manual integration required. Review needs at least "
+                                   f"{review_floor(targets)} actions, budget is {config['agent_turns']}. "
+                                   "Model was not started.")
             errors = ""
             tag = "local/" + project + "-rkmpp:candidate-" + target + "-" + job.name[-8:]
             rounds = 1 if no_agent else config["repair_rounds"]
@@ -491,6 +505,7 @@ def discover(workspace):
             git(local, "checkout", "--detach", "origin/main")
         current = current_version(project, local)
         records.append({"project": project, "current": current, "latest": latest["tag_name"].removeprefix("v"),
+                        "fork_base": git(local, "rev-parse", "HEAD"),
                         "update": version(latest["tag_name"]) > version(current)})
     return records
 
@@ -612,8 +627,17 @@ def poll_releases(args, config, workspace, profile):
         key, options = request
         app_key = record["project"] + ":" + record["latest"]
         now = datetime.datetime.now(datetime.timezone.utc)
+        entry = state.get(key)
+        hold = (entry or {}).get("review_hold")
+        if hold and args.action == "watch":
+            if hold["fork_base"] == record.get("fork_base") and hold["turns"] == config["agent_turns"]:
+                print(json.dumps({"status":"manual-integration-required", "project":record["project"],
+                                  "version":record["latest"], **hold}), flush=True)
+                failed = True
+                continue
+            entry = None  # New fork baseline or budget. Re-evaluate without stale retries.
         due, reason, attempts = release_attempt_due(
-            state.get(key), now, max_attempts, retry_seconds, watch=args.action == "watch")
+            entry, now, max_attempts, retry_seconds, watch=args.action == "watch")
         if not due:
             if reason == "cooldown":
                 last = datetime.datetime.fromisoformat(state[key]["last_attempt_at"])
@@ -678,6 +702,8 @@ def poll_releases(args, config, workspace, profile):
                 save_json(job_path / "result.json", result)
         state[key] = {"status": result["status"], "job": result["job"],
                       "attempts": attempts + 1, "last_attempt_at": now.isoformat()}
+        if result.get("review_hold"):
+            state[key]["review_hold"] = result["review_hold"]
         if key != app_key and result["status"] == "built":
             state[app_key] = state[key].copy()
         save_json(state_path, state)
