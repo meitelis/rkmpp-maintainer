@@ -3,3 +3,4 @@ builder/
 .env
 __pycache__/
 *.pyc
+.memories-stage/
