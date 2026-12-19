@@ -5,7 +5,7 @@ services:
     image: docker:29.9.3-dind@sha256:08a98015fce594af7c382883bea080ea206de74402a95da9dc52b6428c8cd121
     privileged: true
     # Keep 1 GiB above the measured Q4 CPU coding model's 18 GiB cap
-    # for the nested daemon. Host admission separately reserves 1 GiB.
+    # for the nested daemon. Host admission separately reserves 768 MiB.
     mem_limit: 19g
     memswap_limit: 19g
     cpus: 6

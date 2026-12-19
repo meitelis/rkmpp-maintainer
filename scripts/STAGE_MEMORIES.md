@@ -57,7 +57,8 @@ A simple restart keeps the old image.
 The private host directory `.memories-stage/<job>/` contains the qualified
 helper, its result and, after activation, an `applied.json` receipt. The
 `previous-*` directory holds the old files after a successful exchange.
-The job refuses downgrades, conflicting same-version releases, changed helper
+Same-version updates require a newer qualified Jellyfin revision. The job
+refuses downgrades, conflicting candidate tags, changed helper
 file layouts and migration files. If the post-install checks fail, it attempts
 to restore the previous files and helper version marker and leaves
 `sync-pending` for investigation. The backup covers the helper files only.

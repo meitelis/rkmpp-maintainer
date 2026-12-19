@@ -13,6 +13,7 @@ import tarfile
 import time
 import traceback
 import uuid
+import media_updates
 from pathlib import Path
 from agent import run_agent
 from core import command, http_json, latest_release, locked, save_json, version
@@ -59,14 +60,18 @@ def clone(repository, target, ref="main"):
     git(target, "config", "user.email", "rkmpp-maintainer@localhost")
 
 
-def prepare(project, job, target, base_ref="main", source_version=None):
+def prepare(project, job, target, base_ref="main", source_version=None, *, media=None, refresh=False, previous=None):
     version(target)
     profile = PROJECTS[project]
     root, upstream = job / "source", job / "upstream"
     clone(profile["fork"], root, base_ref)
+    if refresh:
+        if not media or base_ref != "main" or source_version:
+            raise RuntimeError("Dependency refresh requires a stable release and the normal fork base")
+        media_updates.refresh_base(root, project, target, previous)
     old = source_version or current_version(project, root)
     version(old)
-    if version(target) <= version(old):
+    if version(target) < version(old) or (target == old and not refresh):
         raise RuntimeError(f"Target {target} is not newer than baseline {old}")
     command(["git", "init", str(upstream)], timeout=30)
     url = "https://github.com/" + profile["upstream"] + ".git"
@@ -74,7 +79,16 @@ def prepare(project, job, target, base_ref="main", source_version=None):
         git(upstream, "fetch", "--depth", "1", url, "refs/tags/" + tag + ":refs/heads/" + ref)
     git(upstream, "checkout", "--detach", "target")
     old_ref, new_ref = git(upstream, "rev-parse", "base^{commit}"), git(upstream, "rev-parse", "target^{commit}")
-    notes, changes = reconcile(project, root, upstream, old, target, old_ref, new_ref)
+    if refresh:
+        manifest = root / ("upstream.json" if project == "immich" else "upstream-version.json")
+        if old != target or json.loads(manifest.read_text())["commit"] != new_ref:
+            raise RuntimeError("Upstream release moved since application review")
+        notes, changes = [], []
+    else:
+        notes, changes = reconcile(project, root, upstream, old, target, old_ref, new_ref)
+    if media:
+        media_updates.pin(root, project, media)
+        notes.append("Jellyfin ARM64 package " + media["version"] + " " + media["digest"])
     save_json(job / "release.json", {"project": project, "baseline": old, "target": target,
         "upstream_commit": new_ref, "fork_base": git(root, "rev-parse", "HEAD"),
         "changes": changes, "merge_notes": notes})
@@ -159,7 +173,7 @@ def previous_review(job, project, target):
 
 
 def run_job(project, config, workspace, target, base_ref="main", source_version=None, publish_code=False, no_agent=False,
-            model_profile="coding"):
+            model_profile="coding", media=None, refresh=False, prior=None):
     job = workspace / "jobs" / (project + "-" + target + "-" + uuid.uuid4().hex[:8])
     job.mkdir(parents=True)
     result = {"project": project, "target": target, "job": str(job), "status": "preparing",
@@ -175,7 +189,15 @@ def run_job(project, config, workspace, target, base_ref="main", source_version=
             docker.verify()
             docker.reap()
             phase(job, result, "reconciliation")
-            root, upstream, notes, changes = prepare(project, job, target, base_ref, source_version)
+            opts = dict(media=media, refresh=refresh, previous=prior) if media else {}
+            root, upstream, notes, changes = prepare(project, job, target, base_ref, source_version, **opts)
+            targets = review_targets(project, root, changes)
+            if media:
+                targets["read"].append(media_updates.RECIPES[project])
+                if project == "memories":
+                    targets["read"].append("go-vod/Dockerfile.rkmpp")
+                result["media_pin"] = media
+                result["dependency_refresh"] = refresh
             task = f"Upgrade {project} from the reconciled baseline to official {target}. "
             important = [p for p in changes if not p.startswith(("l10n/", "android/", "docs/")) and "lock" not in p]
             task += "Upstream files changed: " + ", ".join(important[:150])
@@ -183,6 +205,13 @@ def run_job(project, config, workspace, target, base_ref="main", source_version=
             task += "\nRead upstream files/diffs to verify player and protocol compatibility. "
             task += "Build commands, workflows and tests are protected. Report blockers instead of bypassing them."
             task += verified_lessons(workspace, project)
+            if refresh:
+                task = (f"Read-only runtime dependency review of {project} {target}. The application, "
+                        "protocol and upstream version are unchanged. No upstream diff is expected. "
+                        "Review the managed FFmpeg Dockerfile change and required integration files. "
+                        "The controller independently checks package digest, ARM64 build, runtime files "
+                        "and hardware after this review. Report a concrete incompatibility if present. "
+                        "Finish when the source review is complete. Do not edit files. " + " ".join(notes))
             marker = "Resolve upstream merge conflict: "
             conflicts = [note[len(marker):] for note in notes if note.startswith(marker)]
             errors = ""
@@ -211,8 +240,9 @@ def run_job(project, config, workspace, target, base_ref="main", source_version=
                             lambda p: git(upstream, "diff", "base", "target", "--", p), endpoint,
                             project, job / f"agent-{attempt}.jsonl", turns=config["agent_turns"],
                             generation=settings(config, model_profile)[2],
-                            required_observations=review_targets(project, root, changes),
-                            previous_transcript=previous, retry=attempt > 0, conflict_paths=conflicts)
+                            required_observations=targets,
+                            previous_transcript=previous, retry=attempt > 0, conflict_paths=conflicts,
+                            **({"read_only": True} if refresh else {}))
                         result["agent_review"] = review
                         save_json(job / f"agent-review-{attempt}.json", review)
                         save_json(job / "agent-review.json", review)
@@ -239,6 +269,9 @@ def run_job(project, config, workspace, target, base_ref="main", source_version=
                     if not isinstance(hardware, dict) or hardware.get("ok") is not True or not hardware.get("image_id"):
                         raise RuntimeError("Independent RK3588 hardware qualification was not completed")
                     result["hardware_qualification"] = hardware
+                    if media:
+                        result["media_verified"] = media_updates.inspect_media(
+                            tag, project, media, job / f"hardware-{attempt}", docker.cleanup)
                     result["repair_attempts"] = attempt + 1
                     break
                 except CandidateSourceMutation:
@@ -256,7 +289,7 @@ def run_job(project, config, workspace, target, base_ref="main", source_version=
                     except Exception as cleanup_error:
                         result.setdefault("cleanup_warnings", []).append(str(cleanup_error))
                     save_json(job / "result.json", result)
-                    if attempt + 1 == rounds:
+                    if refresh or attempt + 1 == rounds:
                         raise RuntimeError(f"Candidate failed after {rounds} check/build/hardware attempts: {errors}") from error
             if hardware is None:
                 raise RuntimeError("Missing successful RK3588 hardware qualification")
@@ -543,6 +576,18 @@ def poll_releases(args, config, workspace, profile):
         print(json.dumps({"status": "idle", "reason": "AUTO_UPDATE disabled; no release checks or builds"}), flush=True)
         return delay, failed, deferred
     records = discover(workspace)
+    if args.action == "once" and getattr(args, "repo", None):
+        records = [r for r in records if r["project"] == args.repo]
+    media = None
+    if config.get("track_jellyfin_ffmpeg"):
+        media = media_updates.discover_media(github)
+        observation = {"jellyfin_ffmpeg": media, "driver_heads": media_updates.monitor_drivers(github)}
+        history = workspace / "media-discovery.json"
+        last = json.loads(history.read_text()) if history.exists() else {}
+        changed = [k for k, v in observation["driver_heads"].items()
+                   if last.get("driver_heads", {}).get(k) != v]
+        save_json(history, observation)
+        print(json.dumps({**observation, "driver_changes_for_review": changed}), flush=True)
     print(json.dumps(records), flush=True)
     if args.action not in {"once", "watch"}:
         return delay, failed, deferred
@@ -556,9 +601,16 @@ def poll_releases(args, config, workspace, profile):
     max_attempts = max(1, int(config.get("release_max_attempts", 3)))
     retry_seconds = max(60, int(config.get("release_retry_seconds", 3600)))
     for record in records:
-        if not record["update"]:
+        try:
+            request = media_updates.plan(workspace, record, state, media)
+        except (ValueError, KeyError, OSError, RuntimeError) as error:
+            print(json.dumps({"project": record["project"], "status": "blocked", "error": str(error)}), flush=True)
+            failed = True
             continue
-        key = record["project"] + ":" + record["latest"]
+        if not request:
+            continue
+        key, options = request
+        app_key = record["project"] + ":" + record["latest"]
         now = datetime.datetime.now(datetime.timezone.utc)
         due, reason, attempts = release_attempt_due(
             state.get(key), now, max_attempts, retry_seconds, watch=args.action == "watch")
@@ -585,6 +637,7 @@ def poll_releases(args, config, workspace, profile):
                 published = publish_existing(workspace, Path(state[key]["job"]).name)
                 state[key] = {"status":"built", "job":published["job"],
                               "attempts": attempts + 1, "last_attempt_at": now.isoformat()}
+                state[app_key] = state[key].copy()
                 save_json(state_path, state)
                 print(json.dumps({"status":"published", "project":record["project"],
                                   "pull_request":published["pull_request"]}), flush=True)
@@ -609,7 +662,7 @@ def poll_releases(args, config, workspace, profile):
                       "last_attempt_at": now.isoformat()}
         save_json(state_path, state)
         result = run_job(record["project"], config, workspace, record["latest"],
-                         publish_code=auto_publish, no_agent=args.no_agent, model_profile=profile)
+                         publish_code=auto_publish, no_agent=args.no_agent, model_profile=profile, **options)
         # A built debug job without a verified archive is not a release.
         if result["status"] == "built" and (
                 result.get("candidate_verified") is not True or
@@ -625,6 +678,8 @@ def poll_releases(args, config, workspace, profile):
                 save_json(job_path / "result.json", result)
         state[key] = {"status": result["status"], "job": result["job"],
                       "attempts": attempts + 1, "last_attempt_at": now.isoformat()}
+        if key != app_key and result["status"] == "built":
+            state[app_key] = state[key].copy()
         save_json(state_path, state)
         print(json.dumps(result), flush=True)
         if result["status"] != "built":

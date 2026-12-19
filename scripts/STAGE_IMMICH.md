@@ -34,8 +34,10 @@ state. GitHub publication can be pending. Review the matching source and
 job before deploying. The host checks the completion record, hardware result,
 delivery metadata, archive checksum, ARM64 image config and each layer.
 It removes unrelated archive metadata and loads without tags, then inspects
-the immutable image ID and version before assigning tags. Equal or older
-versions are ignored, including same-version rebuilds. Keep the existing
+the immutable image ID and version before assigning tags. Same-version
+refreshes require a newer qualified Jellyfin revision. Downgrades are
+rejected. Major app upgrades require separate migration review and manual
+import before the staging task can follow the new major. Keep the existing
 candidate tag for rollback. Memories requires a paired Nextcloud helper and
 is outside this task.
 

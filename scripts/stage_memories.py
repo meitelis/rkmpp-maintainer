@@ -13,6 +13,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from scripts.stage_immich import CONTROLLER, docker, filtered_archive, read_json, version
+from scripts.stage_immich import newer_runtime, media_label, verify_runtime
 from delivery import IMAGE_ID, verify_release_image
 
 CACHE = ROOT / ".memories-stage"
@@ -120,7 +121,9 @@ def check_tags(result, current):
         if ref != current[0] and not exists(ref):
             continue
         observed = image(ref)
-        require(observed == expected or (ref != result["image"] and observed[1] < expected[1]),
+        require(observed == expected or (ref != result["image"] and (
+                observed[1] < expected[1] or (observed[1] == expected[1] and
+                result.get("dependency_refresh") and newer_runtime(result, media_label(ref))))),
                 "Refusing downgrade or conflicting same-version image")
     return expected
 
@@ -144,6 +147,7 @@ def prepare(job, result, folder, nc):
                 subprocess.run(["docker", "image", "load", "--quiet"], stdin=stream,
                                check=True, timeout=600)
         require(image(result["image_id"]) == expected, "Unexpected imported image")
+        verify_runtime(result)
         require(installed() == nc and job_for(read_json("/workspace/state.json"), nc[0]) == job
                 and read_json(job + "/result.json") == result, "Job or installation changed")
         check_tags(result, live())

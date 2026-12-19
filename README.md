@@ -37,7 +37,8 @@ a candidate. See [qualification](QUALIFICATION.md) and
 
 - **Model:** pinned Qwen3-Coder-30B-A3B-Instruct **Q4_0**, CPU-only, 16K
   context, four A76 cores (4–7), Q8_0 KV, no swap. The model cgroup is **18 GiB**,
-  the isolated Docker builder **19 GiB**; the host reserves another 1 GiB.
+  the isolated Docker builder **19 GiB**. Admission requires the model limit
+  plus 768 MiB of available host RAM (18.75 GiB total).
 - **Board evidence:** the actual default coding profile passed the protected
   repair smoke `smoke-cffa6889` on 22 Nov 2026. Earlier matched Q4 CPU 16K
   measurement: **14.94 prompt / 6.23 generation tok/s**, **17.13 GiB peak**,
@@ -57,6 +58,22 @@ a candidate. See [qualification](QUALIFICATION.md) and
   measured on each candidate, never inferred from an earlier replay.
 
 ## Operation
+
+The watcher checks the official Jellyfin FFmpeg release separately from
+Immich and Memories. It accepts a stable 8.x.y-N ARM64 Trixie package with
+an exact GitHub asset URL and SHA-256 digest. The watcher records the
+upstream MPP and RGA commit IDs in `data/media-discovery.json` for review.
+It keeps the patched Memories MPP implementation. Arbitrary driver commits
+and new FFmpeg major versions need compatibility review.
+
+A newer package can trigger a read-only model review of an existing
+application release, including a qualified draft whose parent still matches
+the fork base. The rebuild has its own cooldown and attempt counter.
+The existing application delivery stays in place until the new job succeeds.
+The hardware report is accompanied by hashes for FFmpeg, FFprobe, MPP and
+RGA. Memories also compares the smoke image with the shipping image.
+Use `once --repo memories` or `once --repo immich` to check a single project.
+The host and Nextcloud distribution packages are managed separately.
 
 The production source checkout is `/armbian/rkmpp-maintainer`. Its
 `data/` holds models, `jobs/` evidence, candidate archives, `monitor/`

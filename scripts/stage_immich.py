@@ -65,13 +65,51 @@ def inspect(ref):
     return image["Id"], version(image["Config"]["Labels"][LABEL])
 
 
-def stage_needed(target):
+MEDIA_LABEL = "cc.rkmpp.jellyfin-ffmpeg"
+
+
+def media_version(tag):
+    match = re.fullmatch(r"8\.(\d+)\.(\d+)-([1-9]\d*)", tag)
+    if not match:
+        raise ValueError("Invalid FFmpeg revision")
+    return tuple(map(int, match.groups()))
+
+
+def media_label(ref):
+    labels = json.loads(docker("image", "inspect", ref, "--format", "{{json .Config.Labels}}"))
+    return labels.get(MEDIA_LABEL, "")
+
+
+def newer_runtime(result, old):
+    if not result or not result.get("dependency_refresh"):
+        return False
+    verified = result["media_verified"]
+    tag = verified["version"]
+    if (result["media_pin"] != {"version": tag, "digest": verified["digest"]} or
+            not re.fullmatch("sha256:[a-f0-9]{64}", verified["digest"]) or
+            set(verified["files"]) != {"ffmpeg", "ffprobe", "lib/librockchip_mpp.so.1", "lib/librga.so.2"} or
+            not all(re.fullmatch("[a-f0-9]{64}", h) for h in verified["files"].values())):
+        raise ValueError("Incomplete FFmpeg qualification")
+    return media_version(tag) > (media_version(old) if old else ())
+
+
+def verify_runtime(result):
+    if result.get("media_pin") and media_label(result["image_id"]) != result["media_pin"]["version"]:
+        raise ValueError("Wrong imported FFmpeg package")
+
+
+def stage_needed(target, result=None):
     live = json.loads(docker("container", "inspect", "immich_server",
                              "--format", "{{json .Config.Labels}}"))
-    if target <= version(live[LABEL]):
+    running = version(live[LABEL])
+    if target < running or (target == running and not newer_runtime(result, live.get(MEDIA_LABEL, ""))):
         return False
-    if docker("image", "ls", "--quiet", TAG).strip() and target <= inspect(TAG)[1]:
-        return False
+    if target[0] != running[0]:
+        raise ValueError("Review major-version migration before changing the verified tag")
+    if docker("image", "ls", "--quiet", TAG).strip():
+        staged = inspect(TAG)[1]
+        if target < staged or (target == staged and not newer_runtime(result, media_label(TAG))):
+            return False
     return True
 
 
@@ -101,10 +139,12 @@ def filtered_archive(source, dest):
 
 def stage():
     choice = newest(read_json("/workspace/state.json"))
-    if not choice or not stage_needed(choice[0]):
+    if not choice:
         return
     target, job = choice
     result = read_json(job + "/result.json")
+    if not stage_needed(target, result):
+        return
     check_result(job, result)
     image_id = result["image_id"]
     # Snapshot files privately on the host. No host socket in the builder.
@@ -124,8 +164,9 @@ def stage():
                            check=True, timeout=600)
     if inspect(image_id) != (image_id, target):
         raise ValueError("Imported ID or release label differs")
+    verify_runtime(result)
     if (newest(read_json("/workspace/state.json")) != choice or
-            read_json(job + "/result.json") != result or not stage_needed(target)):
+            read_json(job + "/result.json") != result or not stage_needed(target, result)):
         raise ValueError("Job or active version changed during import")
     candidate = result["image"]
     if docker("image", "ls", "--quiet", candidate).strip() and inspect(candidate)[0] != image_id:

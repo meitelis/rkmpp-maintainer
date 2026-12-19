@@ -303,8 +303,8 @@ def pending_conflict(files, paths):
 
 def run_agent(root, upstream, task, diff_reader, endpoint, project, transcript, turns=24,
               responder=None, generation=None, required_observations=None, require_edit=False, previous_transcript=None,
-              conflict_paths=(), retry=False):
-    files = Files(root, lambda p: editable(project, p))
+              conflict_paths=(), retry=False, read_only=False):
+    files = Files(root, lambda p: not read_only and editable(project, p))
     official = Files(upstream, lambda _: False)
     replay = reusable_reads(previous_transcript, files, official, diff_reader, retry=retry)
     conflict = pending_conflict(files, conflict_paths)

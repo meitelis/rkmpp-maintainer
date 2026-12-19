@@ -14,7 +14,7 @@ container. `hybrid_cpu` remains a matched CPU Q4 diagnostic at 4K context.
 Model settings: 16,384-token context, `--threads 4`, CPUs 4–7,
 `--threads-batch 4`, 128/64 batch/ubatch, flash attention, Q8_0
 K/V cache, **18 GiB inner model RAM limit, no swap**, **19 GiB
-builder limit, no swap**, and a further 1 GiB available-host-RAM reserve.
+builder limit, no swap**. Host admission requires 768 MiB above the model limit.
 These limits and Portainer ownership are unchanged. The full output cap for
 coding jobs is 4096 tokens.
 
