@@ -14,6 +14,10 @@ from delivery import IMAGE_ID, verify_release_image
 
 CONTROLLER = "rkmpp-maintainer-maintainer-1"
 TAG = "local/immich-rkmpp:verified"
+SERVER = "local/immich-rkmpp:ready"
+ML = "local/immich-ml-rknn:ready"
+ML_REPO = "ghcr.io/immich-app/immich-machine-learning"
+REVISION = "cc.immich-rkmpp.upstream-revision"
 VERSION = r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
 LABEL = "cc.immich-rkmpp.upstream-version"
 
@@ -80,9 +84,7 @@ def media_label(ref):
     return labels.get(MEDIA_LABEL, "")
 
 
-def newer_runtime(result, old):
-    if not result or not result.get("dependency_refresh"):
-        return False
+def checked_media(result):
     verified = result["media_verified"]
     tag = verified["version"]
     if (result["media_pin"] != {"version": tag, "digest": verified["digest"]} or
@@ -90,12 +92,86 @@ def newer_runtime(result, old):
             set(verified["files"]) != {"ffmpeg", "ffprobe", "lib/librockchip_mpp.so.1", "lib/librga.so.2"} or
             not all(re.fullmatch("[a-f0-9]{64}", h) for h in verified["files"].values())):
         raise ValueError("Incomplete FFmpeg qualification")
-    return media_version(tag) > (media_version(old) if old else ())
+    return media_version(tag)
+
+
+def newer_runtime(result, old):
+    if not result or not result.get("dependency_refresh"):
+        return False
+    return checked_media(result) > (media_version(old) if old else ())
 
 
 def verify_runtime(result):
     if result.get("media_pin") and media_label(result["image_id"]) != result["media_pin"]["version"]:
         raise ValueError("Wrong imported FFmpeg package")
+
+
+def image_id(ref):
+    if not docker("image", "ls", "--quiet", ref).strip():
+        return None
+    return docker("image", "inspect", ref, "--format", "{{.Id}}").decode().strip()
+
+
+def image_info(ref):
+    image = json.loads(docker("image", "inspect", ref))[0]
+    if (image["Os"], image["Architecture"]) != ("linux", "arm64") or not IMAGE_ID.fullmatch(image["Id"]):
+        raise ValueError("Expected a Linux ARM64 image")
+    return image["Id"], image["Config"]["Labels"]
+
+
+def check_ml(ref, release, revision):
+    identity, labels = image_info(ref)
+    if (labels.get("org.opencontainers.image.version") != "v" + release or
+            labels.get("org.opencontainers.image.revision") != revision or
+            labels.get("org.opencontainers.image.source") != "https://github.com/immich-app/immich"):
+        raise ValueError("RKNN image must match the server release and upstream commit")
+    return identity
+
+
+def prepare_pair(server_id, release, upstream):
+    identity, labels = image_info(server_id)
+    if (identity != server_id or version(release)[0] != 4 or labels.get(LABEL) != release or
+            not re.fullmatch("[a-f0-9]{40}", upstream) or labels.get(REVISION) != upstream):
+        raise ValueError("Unexpected server identity or upstream revision")
+    media_version(labels[MEDIA_LABEL])
+    ref = ML_REPO + ":v" + release + "-rknn"
+    docker("image", "pull", "--platform", "linux/arm64", ref)
+    return server_id, check_ml(ref, release, upstream)
+
+
+def publish_pair(server_id, ml_id):
+    # Docker has no multi-tag transaction. Preserve both old IDs, switch the
+    # server last, then read both back. Roll back changes on a failed switch.
+    before = {ref: image_id(ref) for ref in (ML, SERVER)}
+    desired = {ML: ml_id, SERVER: server_id}
+    if before[SERVER] and inspect(before[SERVER])[1] > inspect(server_id)[1]:
+        raise ValueError("Refusing to roll the staged server back")
+    if before[SERVER] and media_version(media_label(before[SERVER])) > media_version(media_label(server_id)):
+        raise ValueError("Refusing to roll the staged FFmpeg package back")
+    if before == desired:
+        return
+    print("Staging Immich pair. Wait for READY before updating the stack.", flush=True)
+    changed = []
+    try:
+        for ref, identity in desired.items():
+            if identity == before[ref]:
+                continue
+            if image_id(ref) != before[ref]:
+                raise ValueError("Image tag changed during staging")
+            changed.append(ref)
+            docker("image", "tag", identity, ref)
+        if any(image_id(ref) != identity for ref, identity in desired.items()):
+            raise ValueError("Staged pair changed during verification")
+    except Exception:
+        for ref in reversed(changed):
+            if image_id(ref) == desired[ref]:
+                if before[ref]:
+                    docker("image", "tag", before[ref], ref)
+                else:
+                    docker("image", "rm", "--no-prune", ref)
+        raise
+    release = ".".join(map(str, inspect(server_id)[1]))
+    print(f"READY Immich {release} {SERVER}={server_id} {ML}={ml_id}. No restart.")
 
 
 def stage_needed(target, result=None):
@@ -106,9 +182,11 @@ def stage_needed(target, result=None):
         return False
     if target[0] != running[0]:
         raise ValueError("Review major-version migration before changing the verified tag")
-    if docker("image", "ls", "--quiet", TAG).strip():
-        staged = inspect(TAG)[1]
-        if target < staged or (target == staged and not newer_runtime(result, media_label(TAG))):
+    tag = SERVER if target[0] == 4 else TAG
+    if docker("image", "ls", "--quiet", tag).strip():
+        staged = inspect(tag)[1]
+        if target < staged or (target == staged and
+                               (not result or not newer_runtime(result, media_label(tag)))):
             return False
     return True
 
@@ -165,6 +243,12 @@ def stage():
     if inspect(image_id) != (image_id, target):
         raise ValueError("Imported ID or release label differs")
     verify_runtime(result)
+    if target[0] == 4:
+        checked_media(result)
+        release = read_json(job + "/release.json")
+        if release.get("target") != result["target"] or release.get("project") != "immich":
+            raise ValueError("Wrong Immich source manifest")
+        pair = prepare_pair(image_id, result["target"], release["upstream_commit"])
     if (newest(read_json("/workspace/state.json")) != choice or
             read_json(job + "/result.json") != result or not stage_needed(target, result)):
         raise ValueError("Job or active version changed during import")
@@ -172,6 +256,9 @@ def stage():
     if docker("image", "ls", "--quiet", candidate).strip() and inspect(candidate)[0] != image_id:
         raise ValueError("Refusing to overwrite an existing candidate")
     docker("image", "tag", image_id, candidate)
+    if target[0] == 4:
+        publish_pair(*pair)
+        return
     docker("image", "tag", image_id, TAG)
     if inspect(TAG) != (image_id, target):
         raise ValueError("Could not verify staged tag")

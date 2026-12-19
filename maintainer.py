@@ -60,11 +60,35 @@ def clone(repository, target, ref="main"):
     git(target, "config", "user.email", "rkmpp-maintainer@localhost")
 
 
+# The v4 integration has passed the isolated ARM64 build and 38 board cases.
+# Only use this exact tree on its original main parent while PR 12 is open.
+# Never follow a moving draft branch or silently overlay unrelated main edits.
+IMMICH_V4_PARENT = "a21c6f304a43fc9221374f71d4ad16e5a6e8569f"
+IMMICH_V4_PORT = "b657e195b349909da6ea7601c2bbecca1f5efd39"
+
+
+def use_immich_port(root, *, monitor=False):
+    if git(root, "rev-parse", "HEAD") != IMMICH_V4_PARENT:
+        return
+    git(root, "fetch", "--no-tags", "origin", IMMICH_V4_PORT)
+    if git(root, "rev-parse", IMMICH_V4_PORT + "^") != IMMICH_V4_PARENT:
+        raise RuntimeError("Unexpected parent of the pinned Immich v4 integration")
+    if monitor:
+        git(root, "checkout", "--detach", IMMICH_V4_PORT)
+    else:
+        # Keep HEAD on main. Publication and source digests include the port.
+        git(root, "restore", "--source=" + IMMICH_V4_PORT, "--worktree", "--", ".")
+    if current_version("immich", root) != "4.0.0" or git(root, "diff", "--name-only", IMMICH_V4_PORT):
+        raise RuntimeError("The Immich v4 baseline differs from its pinned source")
+
+
 def prepare(project, job, target, base_ref="main", source_version=None, *, media=None, refresh=False, previous=None):
     version(target)
     profile = PROJECTS[project]
     root, upstream = job / "source", job / "upstream"
     clone(profile["fork"], root, base_ref)
+    if project == "immich" and base_ref == "main" and not source_version and version(target) >= (4, 0, 0):
+        use_immich_port(root)
     if refresh:
         if not media or base_ref != "main" or source_version:
             raise RuntimeError("Dependency refresh requires a stable release and the normal fork base")
@@ -503,6 +527,8 @@ def discover(workspace):
         else:
             git(local, "fetch", "origin", "main")
             git(local, "checkout", "--detach", "origin/main")
+        if project == "immich" and version(latest["tag_name"]) >= (4, 0, 0):
+            use_immich_port(local, monitor=True)
         current = current_version(project, local)
         records.append({"project": project, "current": current, "latest": latest["tag_name"].removeprefix("v"),
                         "fork_base": git(local, "rev-parse", "HEAD"),

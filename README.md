@@ -101,6 +101,10 @@ watcher records `manual-integration-required` before loading the model.
 It checks again when the fork's main commit, release or review budget changes.
 The full review, build and hardware checks still apply.
 
+For [Immich 4 in Portainer](scripts/STAGE_IMMICH.md), set the server and RKNN
+image names once. After a successful local build, the host stages the matching
+pair. Redeploy the existing stack with re-pull off when ready.
+
 The two-container stack defaults to **release watching enabled** and
 **automatic PR publication disabled**. Use `RELEASE_WATCH_ENABLED=false` to
 pause watching; older Portainer `AUTO_UPDATE=false` values are deliberately
