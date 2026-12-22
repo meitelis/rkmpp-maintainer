@@ -5,7 +5,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from model_settings import memory_bytes, require_model_memory, settings
-from schedule import host_idle
+from schedule import admission, host_idle
 
 GIB = 1024 ** 3
 ADMISSION = 18 * GIB + 768 * 1024 ** 2
@@ -17,6 +17,25 @@ class QwenBoardMemoryTests(unittest.TestCase):
     def setUp(self):
         self.config = json.loads((Path(__file__).resolve().parents[1] / "config.json").read_text())
         self.spec, self.runtime, _ = settings(self.config, "coding")
+
+    def test_stack_restart_load_is_telemetry_and_busy_cpu_still_defers(self):
+        memory = "MemAvailable: 19852680 kB\n"
+        with patch("schedule.cpu_sample", side_effect=[(0,0),(10000,8090),(0,0),(10000,7000)]), \
+                patch("schedule.time.sleep") as sleep, patch("schedule.os.cpu_count", return_value=8), \
+                patch("schedule.os.getloadavg", return_value=(3.352,2,1)), \
+                patch("schedule.Path.read_text", return_value=memory), \
+                patch("schedule.window", side_effect=lambda *a: {"allowed":True, "next_start":"tomorrow",
+                                                               "retry_seconds":90}):
+            idle = admission(self.config)
+            busy = admission(self.config)
+        sleep.assert_called_with(5)
+        self.assertTrue(idle["allowed"])
+        self.assertEqual(idle["load_per_core"], 0.419)
+        self.assertFalse(idle["load_limit_enabled"])
+        self.assertFalse(busy["allowed"])
+        self.assertEqual(busy["reason"], "waiting for cpu")
+        self.assertNotIn("next_start", busy)
+        self.assertIn("next_check_utc", busy)
 
     def test_coding_limit_and_existing_protections(self):
         self.assertEqual(self.runtime["memory"], "18g")

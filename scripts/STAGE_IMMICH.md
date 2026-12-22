@@ -76,6 +76,13 @@ alone keeps the old images. Docker changes tags separately. Wait for the
 two image versions first. The host attempts to restore the previous tags on a
 failed switch. Confirm both containers are healthy and test playback.
 
+The five-minute host check also restores a missing or mismatched RKNN alias
+for an existing v4 server tag, even on days with no new release. It verifies
+the official image's ARM64 architecture, source, release and commit. If the
+registry is unavailable it leaves both tags alone and retries next time.
+The host check never rewrites the saved Portainer stack. Both services must
+use the names shown above for a redeploy to pick up the pair.
+
 The watcher uses the exact tested source in Immich fork PR 12 only while main
 still points to its original parent. This avoids repeating the v3-to-v4 port
 while it awaits review. Later main changes take precedence. No branch is

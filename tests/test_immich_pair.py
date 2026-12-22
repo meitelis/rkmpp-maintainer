@@ -53,6 +53,31 @@ class PairTests(unittest.TestCase):
             self.assertEqual(docker.call_count, 2)
             self.assertEqual(docker.call_args.args[1], "pull")
 
+    def test_missing_ml_repaired_without_new_release(self):
+        with patch.object(stage, "read_json", return_value={}), \
+                patch.object(stage, "image_id", side_effect=[SERVER_ID,None,SERVER_ID,None]), \
+                patch.object(stage, "docker", side_effect=self.mock_docker), \
+                patch.object(stage, "publish_pair") as publish:
+            stage.stage()
+            publish.assert_called_once_with(SERVER_ID, ML_ID)
+
+    def test_healthy_pair_does_not_contact_registry(self):
+        with patch.object(stage, "image_id", side_effect=[SERVER_ID, ML_ID]), \
+                patch.object(stage, "image_info", side_effect=[
+                    (SERVER_ID, {stage.LABEL:"4.0.1",stage.REVISION:REV}),
+                    (ML_ID,self.images[stage.ML_REPO + ":v4.0.1-rknn"]["Config"]["Labels"])]), \
+                patch.object(stage, "prepare_pair") as pull:
+            stage.repair_ml()
+            pull.assert_not_called()
+
+    def test_change_during_repair_leaves_new_tags_alone(self):
+        with patch.object(stage, "image_id", side_effect=[SERVER_ID,None,"new-server"]), \
+                patch.object(stage, "docker", side_effect=self.mock_docker), \
+                patch.object(stage, "publish_pair") as publish:
+            with self.assertRaisesRegex(ValueError, "changed"):
+                stage.repair_ml()
+            publish.assert_not_called()
+
     def test_rollback_retry_and_idempotence(self):
         original = {stage.ML: "old-ml", stage.SERVER: "old-server"}
         tags = original.copy()

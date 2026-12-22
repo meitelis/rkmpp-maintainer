@@ -66,6 +66,8 @@ def host_idle(config, profile="coding"):
     if total <= 0:
         raise RuntimeError("Cannot measure host CPU activity")
     busy = 100 * (1 - idle / total)
+    # The one-minute load includes blocked tasks and recent stack restarts.
+    # Use measured CPU (including I/O wait) for the board's admission decision.
     load = os.getloadavg()[0] / (os.cpu_count() or 1)
     memory = {line.split(':',1)[0]:int(line.split()[1])*1024
               for line in Path("/proc/meminfo").read_text().splitlines() if line.startswith("MemAvailable:")}
@@ -75,13 +77,15 @@ def host_idle(config, profile="coding"):
     blocked = []
     if not busy <= rule.get("max_cpu_percent",25):
         blocked.append("cpu")
-    if not load <= rule.get("max_load_per_core",0.3):
+    # Deployments with an explicit load limit may still opt into that rule.
+    if "max_load_per_core" in rule and not load <= rule["max_load_per_core"]:
         blocked.append("load")
     if available < required:
         blocked.append("memory")
     return {"allowed":not blocked, "reason":"host idle" if not blocked else "waiting for " + ", ".join(blocked),
             "memory_shortfall_bytes":max(0, required - available),
             "cpu_busy_percent":round(busy,2), "load_per_core":round(load,3),
+            "load_limit_enabled":"max_load_per_core" in rule,
             "available_memory_bytes":available, "required_memory_bytes":required}
 
 
@@ -89,6 +93,13 @@ def admission(config, profile="coding", now=None):
     result = window(config, now)
     if result["allowed"] and config.get("work_window") and config["work_window"].get("enabled", True):
         result.update(host_idle(config, profile))
+        if not result["allowed"]:
+            # Tomorrow's window start is misleading during a short idle retry.
+            result.pop("next_start", None)
+            retry = result.setdefault("retry_seconds", config["work_window"].get("idle_retry_seconds", 300))
+            result["next_check_utc"] = ((now or datetime.datetime.now(datetime.timezone.utc))
+                                        .astimezone(datetime.timezone.utc)
+                                        + datetime.timedelta(seconds=retry)).isoformat()
     return result
 
 

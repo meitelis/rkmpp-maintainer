@@ -215,13 +215,43 @@ def filtered_archive(source, dest):
             out.addfile(info, saved.extractfile(member))
 
 
+def repair_ml():
+    """Recreate a missing RKNN alias even if there is no new application job.
+
+    An unused image can be pruned while Portainer is still on the old tag.
+    Only repair an existing, versioned v4 server pair. Never move the server.
+    """
+    server = image_id(SERVER)
+    if not server:
+        return
+    identity, labels = image_info(server)
+    release, revision = labels[LABEL], labels[REVISION]
+    if version(release)[0] != 4 or identity != server:
+        return
+    current = image_id(ML)
+    if current:
+        try:
+            check_ml(current, release, revision)
+            return
+        except ValueError:
+            # Interrupted two-tag switch. The server tag is the commit point.
+            pass
+    print(f"Restoring matching RKNN image for Immich {release}", flush=True)
+    pair = prepare_pair(server, release, revision)
+    if image_id(SERVER) != server or image_id(ML) != current:
+        raise ValueError("Immich tags changed while fetching RKNN")
+    publish_pair(*pair)
+
+
 def stage():
     choice = newest(read_json("/workspace/state.json"))
     if not choice:
+        repair_ml()
         return
     target, job = choice
     result = read_json(job + "/result.json")
     if not stage_needed(target, result):
+        repair_ml()
         return
     check_result(job, result)
     image_id = result["image_id"]

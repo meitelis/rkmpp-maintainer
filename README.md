@@ -89,8 +89,11 @@ Only the **Portainer** stack manages the running services. Do not run host
 | `AUTO_PUBLISH=false` | Keep verified candidates locally; **no GitHub PR** |
 | `AUTO_PUBLISH=true` | Request a candidate PR only after checks/hardware qualification; requires a narrowly scoped `GITHUB_TOKEN`. **Do not enable before execution isolation is qualified.** |
 
-New heavy jobs must satisfy the night window, CPU/load thresholds and RAM
-headroom. In-flight jobs may finish after 08:00; later jobs defer. Failed
+The Radxa samples CPU and I/O wait over five seconds. New heavy jobs need
+the night window, at most 25% busy CPU and sufficient RAM. Load average is
+reported for diagnostics. A recent stack restart can keep it high while the
+CPU is idle. A busy board retries in 90 seconds and logs the expected check
+time. In-flight jobs may finish after 08:00. Later jobs defer. Failed
 releases have bounded cooldown/retries; unexpected GitHub errors back off
 rather than restarting the container repeatedly. Daily wake-ups account
 for Irish daylight-saving changes.
