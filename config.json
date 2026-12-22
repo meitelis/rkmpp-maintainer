@@ -1,6 +1,7 @@
 {
   "poll_seconds": 86400,
   "night_poll_seconds": 900,
+  "night_cpu_ceiling": 75,
   "local_only_projects": ["immich"],
   "track_jellyfin_ffmpeg": true,
   "repair_rounds": 3,

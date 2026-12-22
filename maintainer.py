@@ -941,4 +941,7 @@ def main():
 
 
 if __name__ == "__main__":
+    import sys
+    if sys.argv[1:2] in (["watch"], ["check"], ["once"]):
+        os.execv(sys.executable, [sys.executable, str(HERE / "controller.py"), *sys.argv[1:]])
     main()

@@ -54,12 +54,7 @@ services:
       # Watch stable upstream releases, but never deploy production apps.
       # Separate override avoids old AUTO_UPDATE=false Portainer stack values.
       AUTO_UPDATE: ${RELEASE_WATCH_ENABLED:-true}
-      # Independent opt-in: publish only fully hardware-qualified candidates.
-      AUTO_PUBLISH: ${AUTO_PUBLISH:-false}
-      # A fine-grained token scoped to only the two fork repositories.
-      # Never pass this token to builder/model/verification containers.
-      GITHUB_TOKEN: ${GITHUB_TOKEN:-}
-      MODEL_ENDPOINT: ${MODEL_ENDPOINT:-}
+      # Automatic jobs use public metadata and the isolated local model.
       # Optional diagnostic model choice; default coding = CPU-only Q4 16K.
       # Existing hybrids were slower on-board and must not run unattended.
       MODEL_PROFILE: ${MODEL_PROFILE:-}

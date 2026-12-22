@@ -5,5 +5,6 @@ COPY *.py config.json portainer-stack.yml Dockerfile.rknpu2 Dockerfile.executor 
 COPY tests ./tests
 RUN --mount=type=bind,source=scripts,target=/opt/maintainer/scripts,readonly python3 -m unittest discover -s tests -v
 ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
-ENTRYPOINT ["python3", "/opt/maintainer/maintainer.py"]
+RUN python3 release_source.py
+ENTRYPOINT ["python3", "/opt/maintainer/controller.py"]
 CMD ["check"]
