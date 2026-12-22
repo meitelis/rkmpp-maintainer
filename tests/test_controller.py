@@ -9,6 +9,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import controller as c
+import runner
 import release_source as source
 from core import save_json
 from evidence import candidate_source_digest
@@ -112,6 +113,87 @@ class ControllerTests(unittest.TestCase):
         self.worker.cycle()
         self.assertIn("immich:4.0.1", c.read(self.worker.index))
         self.docker.build.assert_called_once()
+
+    def test_bad_result_after_restart_does_not_replace_previous_delivery(self):
+        self.worker.cycle()
+        previous = self.worker.index.read_bytes()
+        self.latest.return_value = "4.0.2"
+        with patch.object(self.worker, "commit", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                self.worker.cycle()
+        entry = c.read(self.worker.queue)["immich"]
+        result = self.root / "jobs" / entry["job"] / "result.json"
+        result.write_text("{")
+        self.worker.cycle()
+        self.assertEqual(self.worker.index.read_bytes(), previous)
+        retry = c.read(self.worker.queue)["immich"]
+        self.assertEqual((retry["status"], retry["attempts"]), ("retry", 1))
+        self.assertEqual(result.read_text(), "{")
+        self.assertEqual(self.docker.build.call_count, 2)
+
+    def test_unreadable_request_isolated_from_other_project(self):
+        self.worker.projects = ["memories", "immich"]
+        malformed = {"status": "running", "job": "../invalid"}
+        save_json(self.worker.queue, {"memories": malformed})
+        self.assertEqual(self.worker.cycle(), (5, 1))
+        self.assertEqual(c.read(self.worker.queue)["memories"], malformed)
+        self.assertIn("immich:4.0.1", c.read(self.worker.index))
+        self.latest.assert_called_once_with("immich")
+
+    def test_recovery_rejects_replaced_result_link(self):
+        self.model.side_effect = KeyboardInterrupt
+        with self.assertRaises(KeyboardInterrupt):
+            self.worker.cycle()
+        entry = c.read(self.worker.queue)["immich"]
+        path = self.root / "jobs" / entry["job"] / "result.json"
+        original = path.rename(self.root / "original.json")
+        path.symlink_to(original)
+        self.worker.cycle()
+        self.assertTrue(path.is_symlink())
+        self.assertEqual(c.read(original)["status"], "running")
+        self.assertEqual(c.read(self.worker.queue)["immich"]["status"], "retry")
+        self.assertFalse(self.worker.index.exists())
+
+    def test_fully_cached_retry_skips_model_and_repeats_independent_checks(self):
+        self.docker.checks.side_effect = KeyboardInterrupt
+        with self.assertRaises(KeyboardInterrupt):
+            self.worker.cycle()
+        self.worker.cycle()
+        queue = c.read(self.worker.queue)
+        queue["immich"]["due"] = "2000-01-01T00:00:00+00:00"
+        save_json(self.worker.queue, queue)
+        self.docker.checks.side_effect = None
+        self.assertEqual(self.worker.cycle(), (5, 0))
+        self.docker.model.assert_called_once()
+        self.assertEqual(self.model.call_count, 4)
+        self.assertEqual(self.docker.checks.call_count, 2)
+        self.docker.hardware.assert_called_once()
+        self.docker.export.assert_called_once()
+
+    def test_page_limit_stops_reading_before_model_start(self):
+        self.config["max_review_pages"] = 1
+        def too_many():
+            yield "local", "first", 0, "page"
+            yield "local", "second", 0, "page"
+            self.fail("read past the first excess page")
+        with patch("release_review.pages", return_value=too_many()):
+            self.assertEqual(self.worker.cycle(), (5, 1))
+        self.assertIn("page budget", c.read(self.worker.queue)["immich"]["error"])
+        self.docker.model.assert_not_called()
+        self.docker.build.assert_not_called()
+
+    def test_device_probe_is_named_and_cleaned_on_failure(self):
+        docker = runner.Docker({"node_image": "node"}, self.root)
+        with patch.object(docker, "verify"), patch.object(docker, "cleanup") as cleanup, \
+                patch("runner.command", side_effect=[IMAGE, "arm64", RuntimeError("missing device")]) as run:
+            with self.assertRaisesRegex(RuntimeError, "missing device"):
+                docker.hardware("immich", self.root / "source", "candidate", "hardware.log")
+        probe = run.call_args.args[0]
+        name = probe[probe.index("--name") + 1]
+        self.assertTrue(name.startswith("rkmpp-maintainer-"))
+        self.assertIn("rkmpp.maintainer.transient=true", probe)
+        self.assertEqual(probe[-4:], ["/dev/dri", "/dev/dma_heap", "/dev/mpp_service", "/dev/rga"])
+        cleanup.assert_called_once_with(name)
 
     def test_recover_crash_reuses_pages_without_repeating_all_calls(self):
         self.model.side_effect = [OK, OK, KeyboardInterrupt]

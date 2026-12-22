@@ -2,6 +2,7 @@
 import hashlib
 import json
 import re
+from itertools import islice
 
 from agent import Files, complete, completed_review, editable
 from core import save_json
@@ -63,18 +64,20 @@ def pages(job, release):
             start = end
 
 
-def review(job, release, endpoint, config, progress, diagnostic=""):
+def review(job, release, start_model, config, progress, diagnostic=""):
     project = release["project"]
     spec, _, generation = settings(config, "coding")
     files = Files(job / "source", lambda name: editable(project, name))
     cache = job.parent.parent / "page-reviews"
     cache.mkdir(exist_ok=True)
     edits = 0
+    endpoint = None
+    limit = config.get("max_review_pages", 128)
     readonly = release["baseline"] == release["target"]
     while True:
         digest = candidate_source_digest(job / "source")
-        queue = list(pages(job, release))
-        if not queue or len(queue) > config.get("max_review_pages", 128):
+        queue = list(islice(pages(job, release), limit + 1))
+        if not queue or len(queue) > limit:
             raise ValueError("Review input exceeds the bounded page budget")
         accepted = []
         for i, (kind, name, start, page) in enumerate(queue, 1):
@@ -88,8 +91,12 @@ def review(job, release, endpoint, config, progress, diagnostic=""):
             key = hashlib.sha256(json.dumps([messages, spec["sha256"], digest, release["upstream_commit"]],
                                             sort_keys=True).encode()).hexdigest()
             saved = cache / (key + ".json")
-            progress(f"review {i}/{len(queue)} {kind} {name} +{start}")
-            if saved.exists():
+            cached = saved.exists()
+            if not cached and endpoint is None:
+                endpoint = start_model()
+            phase = "cached review" if cached else "review"
+            progress(f"{phase} {i}/{len(queue)} {kind} {name} +{start}")
+            if cached:
                 action = json.loads(saved.read_text())
                 if action.get("action") != "finish":
                     raise ValueError("Invalid review checkpoint")
@@ -110,7 +117,7 @@ def review(job, release, endpoint, config, progress, diagnostic=""):
             if action.get("action") != "finish":
                 raise ValueError("Expected a review decision")
             summary = completed_review(action)
-            if not saved.exists():
+            if not cached:
                 save_json(saved, action)
             accepted.append(dict(header, key=key, summary=summary))
         else:

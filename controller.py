@@ -11,7 +11,7 @@ from pathlib import Path
 
 from core import locked, save_json
 from media_updates import discover_media, monitor_drivers
-from release_pipeline import build, qualified
+from release_pipeline import build, verify_recovery
 from release_source import HERE, SEEDS, latest, plan, public
 from runner import Docker
 from schedule import admission, seconds_until_next_night, window
@@ -63,27 +63,28 @@ class Controller:
         log(entry["status"], project=project, version=entry["request"]["target"],
             attempts=entry["attempts"], reason=entry["error"], next_attempt=None if failed else entry["due"])
 
-    def recover(self):
-        for project in self.projects:
-            entry = self.state.get(project, {})
-            if entry.get("status") != "running":
-                continue
+    def recover(self, project, entry):
+        request = entry["request"]
+        if (request["project"] != project or not re.fullmatch(r"\d+\.\d+\.\d+", request["target"])
+                or type(entry["attempts"]) is not int or entry["attempts"] < 1 or not entry["started"]):
+            raise ValueError("Invalid interrupted request")
+        try:
             name = entry["job"]
-            if not re.fullmatch(project + r"-\d+\.\d+\.\d+-[0-9a-f]{8}", name):
+            if not re.fullmatch(project + "-" + re.escape(request["target"]) + "-[0-9a-f]{8}", name):
                 raise ValueError("Invalid interrupted job")
             folder = self.home / "jobs" / name
-            if folder.is_symlink():
+            path = folder / "result.json"
+            if folder.parent.is_symlink() or folder.is_symlink() or path.is_symlink():
                 raise ValueError("Unsafe interrupted job")
-            result = qualified(folder, entry["request"])
-            if result:
-                self.commit(project, entry, result)
-            else:
-                path = folder / "result.json"
-                previous = read(path)
-                if previous.get("status") == "running":
-                    previous.update(status="interrupted", finished_at=utc().isoformat())
-                    save_json(path, previous)
-                self.failure(project, entry, "Stopped before delivery")
+            result = read(path)
+            if result.get("status") == "running":
+                result.update(status="interrupted", finished_at=utc().isoformat())
+                save_json(path, result)
+            verify_recovery(folder, request, result)
+        except Exception as error:
+            self.failure(project, entry, f"Recovery failed: {error}")
+            return
+        self.commit(project, entry, result)
 
     def start(self, request, attempts):
         project, target = request["project"], request["target"]
@@ -102,14 +103,23 @@ class Controller:
 
     def cycle(self, check=False, manual=False):
         self.state = read(self.queue)
+        unavailable = set()
         if not check:
             # On restart the old model can still own the RAM needed for admission.
             if not getattr(self, "cleaned", False):
                 Docker(self.config, self.home).reap()
                 self.cleaned = True
-            self.recover()
+            for project in self.projects:
+                try:
+                    entry = self.state.get(project, {})
+                    if entry.get("status") == "running":
+                        self.recover(project, entry)
+                except Exception as error:
+                    # Preserve unreadable requests or uncommitted deliveries for inspection.
+                    unavailable.add(project)
+                    log("recovery error", project=project, reason=str(error)[-400:])
         if not manual and not check and not window(self.config)["allowed"]:
-            return seconds_until_next_night(self.config), 0
+            return seconds_until_next_night(self.config), int(bool(unavailable))
         package = discover_media(public)
         if not check:
             history = self.home / "media-discovery.json"
@@ -118,10 +128,12 @@ class Controller:
                 save_json(history, {"observed_date":utc().date().isoformat(), "jellyfin_ffmpeg":package,
                                     "driver_heads":monitor_drivers(public)})
         index = read(self.index)
-        wait, code = self.poll, 0
+        wait, code = (min(self.poll, 300), 1) if unavailable else (self.poll, 0)
         # Discover both before running either. Alternate the first slot after every job.
         pending = []
         for project in self.projects:
+            if project in unavailable:
+                continue
             try:
                 target = latest(project)
                 request = plan(project, self.home, index, target, package)

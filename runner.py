@@ -404,11 +404,15 @@ class Docker:
         arch = command(["docker", "image", "inspect", tag, "--format", "{{.Architecture}}"], timeout=30)
         if arch != "arm64":
             raise RuntimeError("Hardware qualification requires an ARM64 candidate")
-        for path in ("/dev/dri", "/dev/dma_heap", "/dev/mpp_service", "/dev/rga"):
-            command(["docker", "run", "--rm", "--network", "none", "--privileged",
+        name = "rkmpp-maintainer-devices-" + uuid.uuid4().hex[:12]
+        try:
+            command(["docker", "run", "--rm", "--name", name, "--network", "none", "--privileged",
                      "--label", "rkmpp.maintainer.transient=true",
                      "--entrypoint", "sh", self.config["node_image"],
-                     "-c", f"test -e {path}"], timeout=60)
+                     "-ec", 'for path in "$@"; do test -e "$path" || { echo "Missing $path"; exit 1; }; done',
+                     "probe", "/dev/dri", "/dev/dma_heap", "/dev/mpp_service", "/dev/rga"], timeout=60)
+        finally:
+            self.cleanup(name)
         if project == "immich":
             from hardware_gate import validate_immich_report
             name = "rkmpp-maintainer-hardware-" + uuid.uuid4().hex[:12]

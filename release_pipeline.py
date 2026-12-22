@@ -1,7 +1,7 @@
 """One isolated release job. Only a verified export may enter the staging index."""
+import contextlib
 import datetime as dt
 import hashlib
-import json
 import os
 import tarfile
 import traceback
@@ -21,19 +21,32 @@ def now():
     return dt.datetime.now(dt.timezone.utc).isoformat()
 
 
-def qualified(job, request):
-    path = job / "result.json"
-    if not path.is_file():
-        return None
-    r = json.loads(path.read_text())
-    if (r.get("status") != "built" or r.get("request") != request or r.get("job") != str(job)
-            or not r.get("finished_at") or r.get("project") != request["project"]
-            or r.get("target") != request["target"] or not r.get("candidate_verified")):
-        return None
-    if (r["candidate_source_sha256"] != candidate_source_digest(job / "source")
-            or verify_release_image(job, r) != r["delivery"]):
+def verify_recovery(job, request, result):
+    """Revalidate an export written just before a controller interruption."""
+    project, target = request["project"], request["target"]
+    expected = f"local/{project}-rkmpp:candidate-{target}-{job.name[-8:]}"
+    if (result.get("status") != "built" or result.get("request") != request
+            or result.get("job") != str(job) or result.get("image") != expected
+            or not result.get("finished_at") or result.get("project") != project
+            or result.get("target") != target or result.get("candidate_verified") is not True):
+        raise ValueError("Stopped before verified delivery")
+    source = job / "source"
+    if (source.is_symlink() or result["candidate_source_sha256"] != candidate_source_digest(source)
+            or verify_release_image(job, result) != result["delivery"]):
         raise ValueError("Completed job changed before recovery")
-    return r
+
+
+def review_attempt(job, release, docker, config, progress, attempt, diagnostic):
+    # Keep one model for all cache misses, and always unload it before checks.
+    with contextlib.ExitStack() as stack:
+        def start_model():
+            progress("starting local reviewer")
+            model = docker.model(profile="coding", metrics_path=job / f"model-runtime-{attempt}.json")
+            endpoint = stack.enter_context(model)
+            record_runtime(job, docker)
+            return endpoint
+
+        return review(job, release, start_model, config, progress, diagnostic)
 
 
 def build(job, request, config, notify):
@@ -63,16 +76,12 @@ def build(job, request, config, notify):
         with job_budget(config, workspace):
             progress("preflight")
             require_space(workspace, config["build_free_bytes"])
-            docker.verify()
             docker.reap()
             progress("source")
             release = prepare(job, request)
             diagnostic = ""
             for attempt in range(2):
-                progress("starting local reviewer")
-                with docker.model(profile="coding", metrics_path=job / f"model-runtime-{attempt}.json") as endpoint:
-                    record_runtime(job, docker)
-                    report = review(job, release, endpoint, config, progress, diagnostic)
+                report = review_attempt(job, release, docker, config, progress, attempt, diagnostic)
                 if report["review_complete"] is not True:
                     raise ValueError("Incomplete review")
                 result.update(agent_review=report, candidate_source_sha256=report["source_sha256"])

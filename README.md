@@ -24,7 +24,8 @@ storage. Only Portainer manages the running containers.
 3. Review fixed pages with the local Qwen coding model. Each page requires an
    explicit decision. Only eligible local files can be edited. A correction
    invalidates the previous review. Identical reviewed pages can be reused
-   after a restart. The controller unloads Qwen before building.
+   after a restart. Only missing reviews start Qwen. The controller stops
+   reading at the first page over the limit and unloads Qwen before building.
 4. Run independent checks, build for ARM64, exercise the hardware and check
    the runtime and Docker archive against the tested image ID. A failure keeps
    the last verified delivery intact. One repair attempt is allowed per job.
@@ -73,7 +74,10 @@ for running or blocked requests and `data/jobs/<job>/result.json` for evidence.
 Keep `data/state.json` and qualified job sources. The staging index changes
 only after successful export. On restart a completed export is rechecked and
 committed without a duplicate build. An interrupted attempt counts toward the
-limit. Reaping orphaned model containers requires the exclusive workspace lock.
+limit. An unreadable or changed export follows the same retry limit and
+cannot replace a verified delivery. A malformed queue entry is reported for
+its own project so the other project can still run. Reaping orphaned model
+and device probe containers requires the exclusive workspace lock.
 
 ## Development
 
