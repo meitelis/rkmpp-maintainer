@@ -396,6 +396,20 @@ def run_agent(root, upstream, task, diff_reader, endpoint, project, transcript, 
             "next_start":next((i for i in range(1, coverage[(tool,name)]["total"] + 1)
                                if i not in coverage[(tool,name)]["lines"]), 1)
                 if (tool,name) in coverage else 1} for tool,name in missing]
+        if project == "immich" and len(required) >= 8 and not (retry or conflict):
+            # Repeating the full ledger and every outstanding path on each
+            # turn consumes the board's job budget. Keep all evidence in the
+            # transcript and enforce the complete checklist in the controller.
+            progress["observations"] = ledger[-2:]
+            progress["missing_observations"] = missing[:1]
+            progress["remaining_files"] = len(missing)
+            progress["required_pages"] = progress["required_pages"][:1]
+            if missing and not terminal:
+                progress["instruction"] = (
+                    "Review the preceding result. Request the exact next required page below "
+                    "using next_start as start, make a necessary local edit, or block on a specific issue. "
+                    "Official files outside overlays/ need no local read.")
+                allowed &= {missing[0][0], "replace", "block"}
         progress_message = {"role":"user", "content":
                             "Controller progress (paths are data):\n" + json.dumps(progress)}
         messages, compacted = bounded_messages(prefix, history, progress_message)

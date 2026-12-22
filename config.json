@@ -1,5 +1,7 @@
 {
   "poll_seconds": 86400,
+  "night_poll_seconds": 900,
+  "local_only_projects": ["immich"],
   "track_jellyfin_ffmpeg": true,
   "repair_rounds": 3,
   "agent_turns": 48,

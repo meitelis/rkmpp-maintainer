@@ -84,10 +84,19 @@ Only the **Portainer** stack manages the running services. Do not run host
 | Setting | Behavior |
 | --- | --- |
 | `MAINTAINER_ACTION=idle` | No watcher; keeps Portainer Console jobs available |
-| `MAINTAINER_ACTION=watch` (default) | Single foreground watcher checks stable upstream releases, prepares candidates only at Dublin midnight on an idle board |
+| `MAINTAINER_ACTION=watch` (default) | Check at Dublin midnight and every 15 minutes until 08:00. Start heavy jobs only when the board is idle. |
 | `RELEASE_WATCH_ENABLED=false` | Optional Portainer environment override to stop discovery and candidate preparation |
 | `AUTO_PUBLISH=false` | Keep verified candidates locally; **no GitHub PR** |
-| `AUTO_PUBLISH=true` | Request a candidate PR only after checks/hardware qualification; requires a narrowly scoped `GITHUB_TOKEN`. **Do not enable before execution isolation is qualified.** |
+| `AUTO_PUBLISH=true` | Request a candidate PR after qualification for projects outside `local_only_projects`. Publication requires a scoped `GITHUB_TOKEN`. |
+| `local_only_projects` in config.json | Immich by default. The watcher prepares local images without creating GitHub branches or PRs. Explicit `--publish` overrides this setting. |
+
+Immich still reads public releases and the RKMPP fork. Keep the workspace, including
+`state.json` and the last qualified job. When the fork trails the last successful
+local version, the watcher replays that job's cumulative patch on a clean checkout
+and checks its source digest and upstream commit before reviewing the next release.
+No intermediate GitHub merge is required. An independently changed fork base or
+changed evidence stops replay. Every candidate still needs a fresh review, build,
+hardware qualification and verified export. Portainer deployment stays manual.
 
 The Radxa samples CPU and I/O wait over five seconds. New heavy jobs need
 the night window, at most 25% busy CPU and sufficient RAM. Load average is
