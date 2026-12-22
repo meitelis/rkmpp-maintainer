@@ -13,7 +13,9 @@ class PortainerTests(unittest.TestCase):
         root = Path(__file__).resolve().parents[1]
         stack = (root / "portainer-stack.yml").read_text()
         self.assertIn('AUTO_UPDATE: ${RELEASE_WATCH_ENABLED:-true}', stack)
-        self.assertIn('AUTO_PUBLISH: ${AUTO_PUBLISH:-false}', stack)
+        self.assertNotIn("AUTO_PUBLISH:", stack)
+        self.assertNotIn("GITHUB_TOKEN:", stack)
+        self.assertNotIn("MODEL_ENDPOINT:", stack)
         self.assertNotIn('  qualifier:', stack)
         self.assertIn('  builder:', stack)
         self.assertIn('  maintainer:', stack)

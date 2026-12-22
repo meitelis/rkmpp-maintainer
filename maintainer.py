@@ -12,6 +12,7 @@ import shutil
 import tarfile
 import time
 import traceback
+import urllib.error
 import uuid
 import media_updates
 from pathlib import Path
@@ -24,7 +25,7 @@ from limits import job_budget, require_space
 from evidence import CandidateSourceMutation, candidate_source_digest, record_runtime, save_manifest
 from qualification import runtime_checks
 from model_settings import settings
-from schedule import admission, seconds_until_next_night, wait_for_window
+from schedule import admission, seconds_until_next_night, wait_for_window, window
 from delivery import verify_release_image
 from lessons import verified_lessons, record_verified_repair
 
@@ -49,8 +50,16 @@ def recover_jobs(workspace):
 
 
 def github(path, data=None, method=None):
-    return http_json("https://api.github.com/" + path, data=data,
-                     token=os.environ.get("GITHUB_TOKEN"), method=method)
+    url = "https://api.github.com/" + path
+    token = os.environ.get("GITHUB_TOKEN")
+    try:
+        return http_json(url, data=data, token=token, method=method)
+    except urllib.error.HTTPError as error:
+        if (error.code != 401 or not token or data is not None or method is not None or
+                not re.fullmatch(r"repos/[\w.-]+/[\w.-]+/(releases\?per_page=100|releases/latest|commits\?per_page=1)", path)):
+            raise
+        # A stale publication credential must not block public release discovery.
+        return http_json(url)
 
 
 def clone(repository, target, ref="main"):
@@ -82,13 +91,65 @@ def use_immich_port(root, *, monitor=False):
         raise RuntimeError("The Immich v4 baseline differs from its pinned source")
 
 
+def local_immich_base(workspace, root, target, refresh):
+    """Replay the last qualified cumulative patch on a clean fork checkout."""
+    state_path = workspace / "state.json"
+    if not state_path.exists():
+        return None
+    state = json.loads(state_path.read_text())
+    base = version(current_version("immich", root))
+    choices = []
+    for key, entry in state.items():
+        if not re.fullmatch(r"immich:\d+\.\d+\.\d+", key) or entry["status"] not in {"built", "publication-pending"}:
+            continue
+        tag = key.split(":")[1]
+        if version(tag) > version(target):
+            raise RuntimeError("Immich target is older than a qualified local release")
+        if version(tag) > base and (tag != target or refresh):
+            choices.append((version(tag), tag, entry))
+    if not choices:
+        return None
+    _, tag, entry = max(choices)
+    job = Path(entry["job"])
+    if (job.is_symlink() or job.resolve().parent != (workspace / "jobs").resolve()
+            or not re.fullmatch("immich-" + re.escape(tag) + "-[0-9a-f]{8}", job.name)):
+        raise RuntimeError("Unexpected local Immich job path")
+    result = json.loads((job / "result.json").read_text())
+    release = json.loads((job / "release.json").read_text())
+    hw = result.get("hardware_qualification", {})
+    image = result.get("image_id", "")
+    patch = job / "candidate.diff"
+    if (result.get("job") != str(job) or result.get("kind") != "release-candidate"
+            or result.get("status") not in {"built", "publication-pending"} or not result.get("finished_at")
+            or any(r.get("project") != "immich" or r.get("target") != tag for r in (release, result))
+            or result.get("candidate_verified") is not True
+            or result.get("agent_review", {}).get("review_complete") is not True
+            or not re.fullmatch("sha256:[0-9a-f]{64}", image)
+            or hw.get("ok") is not True or hw.get("image_id") != image
+            or result.get("delivery", {}).get("image_id") != image
+            or patch.is_symlink() or hashlib.sha256(patch.read_bytes()).hexdigest() != result.get("candidate_diff_sha256")):
+        raise RuntimeError("Unverified local Immich baseline")
+    if release["fork_base"] != git(root, "rev-parse", "HEAD"):
+        raise RuntimeError("Fork changed independently of the locally reviewed Immich baseline")
+    # Keep HEAD on main so every new diff is self-contained, including added files.
+    git(root, "apply", "--index", str(patch.resolve()))
+    if (candidate_source_digest(root) != result["candidate_source_sha256"]
+            or current_version("immich", root) != tag
+            or json.loads((root / "upstream.json").read_text())["commit"] != release["upstream_commit"]):
+        raise RuntimeError("Replayed Immich source differs from qualified source")
+    print(json.dumps({"status": "local-baseline", "version": tag, "job": job.name}), flush=True)
+    return release["upstream_commit"]
+
+
 def prepare(project, job, target, base_ref="main", source_version=None, *, media=None, refresh=False, previous=None):
     version(target)
     profile = PROJECTS[project]
     root, upstream = job / "source", job / "upstream"
     clone(profile["fork"], root, base_ref)
+    local_commit = None
     if project == "immich" and base_ref == "main" and not source_version and version(target) >= (4, 0, 0):
         use_immich_port(root)
+        local_commit = local_immich_base(job.parent.parent, root, target, refresh)
     if refresh:
         if not media or base_ref != "main" or source_version:
             raise RuntimeError("Dependency refresh requires a stable release and the normal fork base")
@@ -103,6 +164,8 @@ def prepare(project, job, target, base_ref="main", source_version=None, *, media
         git(upstream, "fetch", "--depth", "1", url, "refs/tags/" + tag + ":refs/heads/" + ref)
     git(upstream, "checkout", "--detach", "target")
     old_ref, new_ref = git(upstream, "rev-parse", "base^{commit}"), git(upstream, "rev-parse", "target^{commit}")
+    if local_commit and old_ref != local_commit:
+        raise RuntimeError("Upstream Immich tag moved since local qualification")
     if refresh:
         manifest = root / ("upstream.json" if project == "immich" else "upstream-version.json")
         if old != target or json.loads(manifest.read_text())["commit"] != new_ref:
@@ -608,6 +671,14 @@ def release_attempt_due(entry, now, max_attempts, retry_seconds, *, watch=False)
     return True, "retry", attempts
 
 
+def watch_delay(config, delay, now=None):
+    """Recheck during the open window even when midnight found no release."""
+    if (os.environ.get("AUTO_UPDATE") == "true" and config.get("night_poll_seconds")
+            and config.get("work_window", {}).get("enabled") and window(config, now)["allowed"]):
+        delay = min(delay, max(60, int(config["night_poll_seconds"])))
+    return max(1, min(delay, seconds_until_next_night(config, now)))
+
+
 def poll_releases(args, config, workspace, profile):
     """One bounded discovery cycle. Caller holds the job lock; caller owns sleeping."""
     delay = max(1, int(config.get("poll_seconds", 86400)))
@@ -632,9 +703,10 @@ def poll_releases(args, config, workspace, profile):
     print(json.dumps(records), flush=True)
     if args.action not in {"once", "watch"}:
         return delay, failed, deferred
-    auto_publish = args.publish or (args.action == "watch" and os.environ.get("AUTO_PUBLISH") == "true")
-    if auto_publish and not os.environ.get("GITHUB_TOKEN"):
-        print(json.dumps({"status":"blocked", "reason":"AUTO_PUBLISH requires a scoped GITHUB_TOKEN; no build started"}), flush=True)
+    requested = args.publish or (args.action == "watch" and os.environ.get("AUTO_PUBLISH") == "true")
+    local_only = set(config.get("local_only_projects", [])) if not args.publish else set()
+    if requested and not os.environ.get("GITHUB_TOKEN") and not local_only:
+        print(json.dumps({"status":"blocked", "reason":"Publishing requires GITHUB_TOKEN"}), flush=True)
         return delay, True, False
 
     state_path = workspace / "state.json"
@@ -642,18 +714,31 @@ def poll_releases(args, config, workspace, profile):
     max_attempts = max(1, int(config.get("release_max_attempts", 3)))
     retry_seconds = max(60, int(config.get("release_retry_seconds", 3600)))
     for record in records:
+        local = record["project"] in local_only
+        auto_publish = requested and not local
+        # A previous controller may have qualified an image before a PR failed.
+        # Keep the original evidence intact and skip publication-only retries.
+        planning = state
+        if local:
+            planning = {k: (dict(v, status="built") if k.startswith(record["project"] + ":")
+                             and v.get("status") == "publication-pending" else v) for k, v in state.items()}
         try:
-            request = media_updates.plan(workspace, record, state, media)
+            request = media_updates.plan(workspace, record, planning, media)
         except (ValueError, KeyError, OSError, RuntimeError) as error:
             print(json.dumps({"project": record["project"], "status": "blocked", "error": str(error)}), flush=True)
             failed = True
             continue
         if not request:
             continue
+        if auto_publish and not os.environ.get("GITHUB_TOKEN"):
+            print(json.dumps({"project":record["project"], "status":"blocked",
+                              "reason":"Publishing requires GITHUB_TOKEN"}), flush=True)
+            failed = True
+            continue
         key, options = request
         app_key = record["project"] + ":" + record["latest"]
         now = datetime.datetime.now(datetime.timezone.utc)
-        entry = state.get(key)
+        entry = planning.get(key)
         hold = (entry or {}).get("review_hold")
         if hold and args.action == "watch":
             if hold["fork_base"] == record.get("fork_base") and hold["turns"] == config["agent_turns"]:
@@ -730,7 +815,7 @@ def poll_releases(args, config, workspace, profile):
                       "attempts": attempts + 1, "last_attempt_at": now.isoformat()}
         if result.get("review_hold"):
             state[key]["review_hold"] = result["review_hold"]
-        if key != app_key and result["status"] == "built":
+        if key != app_key and result["status"] in {"built", "publication-pending"}:
             state[app_key] = state[key].copy()
         save_json(state_path, state)
         print(json.dumps(result), flush=True)
@@ -803,7 +888,11 @@ def main():
             # Wake at the next local night-window start, not N hours after
             # a long build. Shorter failure/idle retries remain in effect.
             # Never hold the job lock while sleeping.
-            time.sleep(max(1, min(delay, seconds_until_next_night(config))))
+            now = datetime.datetime.now(datetime.timezone.utc)
+            pause = watch_delay(config, delay, now)
+            print(json.dumps({"status":"sleeping", "retry_seconds":pause,
+                              "next_check_utc":(now + datetime.timedelta(seconds=pause)).isoformat()}), flush=True)
+            time.sleep(pause)
     with locked(workspace / "maintainer.lock"):
         recover_jobs(workspace)
         if args.action == "accept-deployment":
@@ -852,4 +941,7 @@ def main():
 
 
 if __name__ == "__main__":
+    import sys
+    if sys.argv[1:2] in (["watch"], ["check"], ["once"]):
+        os.execv(sys.executable, [sys.executable, str(HERE / "controller.py"), *sys.argv[1:]])
     main()

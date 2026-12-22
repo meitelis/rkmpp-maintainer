@@ -1,5 +1,8 @@
 {
   "poll_seconds": 86400,
+  "night_poll_seconds": 900,
+  "night_cpu_ceiling": 75,
+  "local_only_projects": ["immich"],
   "track_jellyfin_ffmpeg": true,
   "repair_rounds": 3,
   "agent_turns": 48,
@@ -114,10 +117,9 @@
     "end_hour": 8,
     "idle_only": true,
     "max_cpu_percent": 25,
-    "max_load_per_core": 0.3,
     "memory_headroom_bytes": 805306368,
-    "sample_seconds": 1,
-    "idle_retry_seconds": 300,
+    "sample_seconds": 5,
+    "idle_retry_seconds": 90,
     "finish_current_job": true
   },
   "rknpu_image": "local/rkmpp-llama-rknpu2:712f4de-probe1",

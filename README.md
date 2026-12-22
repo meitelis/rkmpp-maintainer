@@ -1,196 +1,91 @@
 # RKMPP maintainer
 
-A **Portainer-managed, local RK3588 release maintainer** for
-[memories-rkmpp](https://github.com/meitelis/memories-rkmpp) and
-[immich-rkmpp](https://github.com/meitelis/immich-rkmpp).
-It prepares update candidates; **you deploy running applications manually**.
-
-## Contract
-
-`Detect → Compare → Reconcile → Repair → Test → Export`
-
-1. Detect newer **stable** upstream Memories/Immich releases against each fork's `main`.
-2. Reconcile known RKMPP integration files with official changes; use the local
-   coding model for bounded source-only repair. The model has file tools, **not a shell**.
-3. Run independent source/build checks and board-specific MPP/RGA/playback tests.
-   Retry a failed repair up to the configured limit; preserve evidence if it fails.
-4. Export a verified Docker `image.tar`, matching metadata and (for Memories)
-   the Nextcloud helper. Mark it `candidate_verified=true` and
-   `validated-awaiting-owner-review`, **not** deployment-approved.
-   Optionally open a **draft** GitHub PR for the candidate.
-5. **Stop.** Never modify the running Immich or Memories stack, and never
-   automatically merge a PR. After source review, manual deployment and actual
-   client playback checks, the owner may explicitly accept that exact image/PR.
-
-The Git-visible candidate source (tracked and unignored untracked files) is
-fingerprinted before independent checks and rechecked after checks, build, hardware
-tests, export, and before PR publication. Generated ignored caches are not
-part of this fingerprint; the independently tested Docker image ID and
-export archive checksum remain required. Any detected source mutation fails
-the candidate instead of silently publishing changed source.
-
-A passing LLM report, Docker build or CI job is **not** sufficient to approve
-a candidate. See [qualification](QUALIFICATION.md) and
-[delivery gates](READY_IMAGES.md).
-
-## Current status and limitations
-
-- **Model:** pinned Qwen3-Coder-30B-A3B-Instruct **Q4_0**, CPU-only, 16K
-  context, four A76 cores (4–7), Q8_0 KV, no swap. The model cgroup is **18 GiB**,
-  the isolated Docker builder **19 GiB**. Admission requires the model limit
-  plus 768 MiB of available host RAM (18.75 GiB total).
-- **Board evidence:** the actual default coding profile passed the protected
-  repair smoke `smoke-cffa6889` on 22 Nov 2026. Earlier matched Q4 CPU 16K
-  measurement: **14.94 prompt / 6.23 generation tok/s**, **17.13 GiB peak**,
-  no OOM. Tested NPU hybrids were slower; they are not the default.
-- **Not yet established:** sustained full-16K prompts, an end-to-end unattended
-  upgrade of both applications, and real production-client playback of a new
-  candidate. These need a separate on-board qualification; passing CI is not a
-  substitute.
-- **Trust boundary:** upstream source and LLM-readable diffs are untrusted.
-  Fork-supplied build/preflight/hardware scripts now execute in a disposable
-  container **inside the isolated Docker daemon**, not directly in the
-  token-bearing controller. Where needed, they still have broad control over
-  that **inner** Docker daemon, and hardware qualification may use privileged
-  **inner** containers. This is risk reduction, **not a hostile-code sandbox**.
-  Automatic candidate preparation remains subject to independent checks,
-  bounded retries and manual deployment; new-release qualification is
-  measured on each candidate, never inferred from an earlier replay.
+The Portainer stack builds updates for Immich and Nextcloud Memories on the Radxa.
+You decide when to deploy each application. Routine updates need no GitHub write
+access, pull requests, new stack tags or hosted model calls.
 
 ## Operation
 
-The watcher checks the official Jellyfin FFmpeg release separately from
-Immich and Memories. It accepts a stable 8.x.y-N ARM64 Trixie package with
-an exact GitHub asset URL and SHA-256 digest. The watcher records the
-upstream MPP and RGA commit IDs in `data/media-discovery.json` for review.
-It keeps the patched Memories MPP implementation. Arbitrary driver commits
-and new FFmpeg major versions need compatibility review.
+The container entrypoint is `controller.py watch`. The two existing services
+are the controller and its isolated Docker builder. Keep the host Docker socket
+out of both. Keep `/armbian/rkmpp-maintainer/data` and `builder` on persistent
+storage. Only Portainer manages the running containers.
 
-A newer package can trigger a read-only model review of an existing
-application release, including a qualified draft whose parent still matches
-the fork base. The rebuild has its own cooldown and attempt counter.
-The existing application delivery stays in place until the new job succeeds.
-The hardware report is accompanied by hashes for FFmpeg, FFprobe, MPP and
-RGA. Memories also compares the smoke image with the shipping image.
-Use `once --repo memories` or `once --repo immich` to check a single project.
-The host and Nextcloud distribution packages are managed separately.
+1. At midnight Europe/Dublin and every 15 minutes until 08:00, check stable
+   Immich and Memories releases and the official Jellyfin FFmpeg ARM64 package.
+   The controller checks again on startup inside the window. An active job can
+   finish after 08:00. A busy board retries after 90 seconds. Admission samples
+   CPU and I/O for five seconds and requires at most 75% busy and at least
+   18.75 GiB of available RAM. Load average does not block the job.
+2. Start from the last qualified full source snapshot or the input bundled
+   in the image. Verify its digest and the official base tag. Reconcile only the
+   changes since that snapshot. The image build fetches the two initial
+   integrations by exact commit. The nightly service never fetches a fork branch.
+3. Review fixed pages with the local Qwen coding model. Each page requires an
+   explicit decision. Only eligible local files can be edited. A correction
+   invalidates the previous review. Identical reviewed pages can be reused
+   after a restart. Only missing reviews start Qwen. The controller stops
+   reading at the first page over the limit and unloads Qwen before building.
+4. Run independent checks, build for ARM64, exercise the hardware and check
+   the runtime and Docker archive against the tested image ID. A failure keeps
+   the last verified delivery intact. One repair attempt is allowed per job.
+   A failed request retries after 15 and 30 minutes. Three failed attempts
+   block those inputs until the release, dependency or input source changes.
+5. The existing host staging jobs run every five minutes. They validate and
+   import the export. Immich also requires a matching official RKNN image.
+   The controller cannot deploy applications. Check that staging succeeded
+   before updating in Portainer.
 
-The production source checkout is `/armbian/rkmpp-maintainer`. Its
-`data/` holds models, `jobs/` evidence, candidate archives, `monitor/`
-checkouts and release state; `builder/` holds the isolated daemon's cache.
-Only the **Portainer** stack manages the running services. Do not run host
-`docker compose up/down` against this stack.
+## Portainer
 
-| Setting | Behavior |
+Keep the existing `local/rkmpp-maintainer:pr10` name. For a maintainer upgrade,
+build the reviewed checkout locally while the board is idle. Use
+`docker build -t local/rkmpp-maintainer:pr10 .` in the trusted checkout.
+In Portainer update the existing rkmpp-maintainer stack with image re-pull
+disabled. A restart alone reuses the old image. Set `RELEASE_WATCH_ENABLED=false`
+to pause automatic builds. The watcher ignores legacy publication settings.
+
+Set these application references **once** with `pull_policy: never`. After
+a matching release is staged, use **Update the stack** on the application
+with re-pull off. A stack update can recreate other changed services too.
+
+| Service | Local reference |
 | --- | --- |
-| `MAINTAINER_ACTION=idle` | No watcher; keeps Portainer Console jobs available |
-| `MAINTAINER_ACTION=watch` (default) | Single foreground watcher checks stable upstream releases, prepares candidates only at Dublin midnight on an idle board |
-| `RELEASE_WATCH_ENABLED=false` | Optional Portainer environment override to stop discovery and candidate preparation |
-| `AUTO_PUBLISH=false` | Keep verified candidates locally; **no GitHub PR** |
-| `AUTO_PUBLISH=true` | Request a candidate PR only after checks/hardware qualification; requires a narrowly scoped `GITHUB_TOKEN`. **Do not enable before execution isolation is qualified.** |
+| Immich server | `local/immich-rkmpp:ready` |
+| Immich machine learning | `local/immich-ml-rknn:ready` |
+| Memories engine | `local/memories-rkmpp:verified` |
 
-New heavy jobs must satisfy the night window, CPU/load thresholds and RAM
-headroom. In-flight jobs may finish after 08:00; later jobs defer. Failed
-releases have bounded cooldown/retries; unexpected GitHub errors back off
-rather than restarting the container repeatedly. Daily wake-ups account
-for Irish daylight-saving changes.
+See [Immich staging](scripts/STAGE_IMMICH.md) and [Memories staging](scripts/STAGE_MEMORIES.md)
+for host setup, recovery and the opt-in helper label. The official Nextcloud
+Memories app remains managed by Nextcloud. Its installed version must match
+the engine. Major migrations, changed package checksums, incompatible upstream
+changes and failed device tests require review. Keep backups before migrations.
 
-An idle check reports the specific busy resources and the RAM shortfall in
-bytes. If the required file observations alone exceed the action budget, the
-watcher records `manual-integration-required` before loading the model.
-It checks again when the fork's main commit, release or review budget changes.
-The full review, build and hardware checks still apply.
-
-For [Immich 4 in Portainer](scripts/STAGE_IMMICH.md), set the server and RKNN
-image names once. After a successful local build, the host stages the matching
-pair. Redeploy the existing stack with re-pull off when ready.
-
-The two-container stack defaults to **release watching enabled** and
-**automatic PR publication disabled**. Use `RELEASE_WATCH_ENABLED=false` to
-pause watching; older Portainer `AUTO_UPDATE=false` values are deliberately
-ignored by the Git Compose file to avoid silently disabling the requested
-release workflow. Neither setting enables production deployment.
-
-## Build and deploy the maintainer (not your applications)
-
-The current development work is in
-[PR #10](https://github.com/meitelis/rkmpp-maintainer/pull/10).
-Until it merges, build its branch explicitly rather than accidentally
-building `main`:
+## Progress and recovery
 
 ```sh
-git -c safe.directory=/armbian/rkmpp-maintainer -C /armbian/rkmpp-maintainer fetch origin codex/qwen-17g-board-admission-20261116
-git -c safe.directory=/armbian/rkmpp-maintainer -C /armbian/rkmpp-maintainer switch --detach FETCH_HEAD
-docker build -t local/rkmpp-maintainer:pr10 /armbian/rkmpp-maintainer
+docker logs --tail 30 -f rkmpp-maintainer-maintainer-1
+journalctl -t rkmpp-stage-immich -t rkmpp-stage-memories -n 30
 ```
 
-In Portainer, update the existing `rkmpp-maintainer` stack using
-[`portainer-stack.yml`](portainer-stack.yml), with
-`pull_policy: never`. Recreate the maintainer service without
-pulling the local image; preserve builder/data mounts and all application
-containers. The old qualifier service will be removed. Check for an explicit
-`RELEASE_WATCH_ENABLED=false` or `MAINTAINER_ACTION=idle` Portainer override. If Portainer loads the stack from Git,
-its repository ref must match the intended branch until PR #10 merges
-(the pre-existing `main` ref is not automatically updated by building
-a different host checkout). See the
-[one-time legacy migration script](scripts/migrate-to-portainer.sh)
-for older installations.
+The foreground service prints the current phase, review page and next wake time.
+A verified export still needs host staging. Inspect `data/release-queue.json`
+for running or blocked requests and `data/jobs/<job>/result.json` for evidence.
+Keep `data/state.json` and qualified job sources. The staging index changes
+only after successful export. On restart a completed export is rechecked and
+committed without a duplicate build. An interrupted attempt counts toward the
+limit. An unreadable or changed export follows the same retry limit and
+cannot replace a verified delivery. A malformed queue entry is reported for
+its own project so the other project can still run. Reaping orphaned model
+and device probe containers requires the exclusive workspace lock.
 
-Confirm the deployed image before testing:
+## Development
 
-```sh
-docker inspect rkmpp-maintainer-maintainer-1 --format '{{.Image}}'
-docker image inspect local/rkmpp-maintainer:pr10 --format '{{.Id}}'
-docker exec rkmpp-maintainer-maintainer-1 python3 /opt/maintainer/maintainer.py smoke --model-profile coding --ignore-window
-```
-
-The two IDs must match. A `status: ready` **smoke** verifies only a controlled
-repair exercise.
-
-### Supervision and recovery
-
-The **maintainer itself** is Docker's foreground service (PID 1), using
-`watch` and `restart: unless-stopped`. No separate qualifier container is
-needed for release preparation. The controller writes each in-flight attempt
-to persistent `/workspace/state.json` **before** starting expensive work.
-On a restart, an interrupted job is retained as evidence and retried with
-the same bounded cooldown/attempt limit. It starts a new candidate attempt,
-not a fake continuation of an interrupted model stream.
-
-Every **actual new-release candidate** still needs complete independent source
-checks, an ARM64 build, RK3588 hardware qualification and export verification.
-`qualification_queue.py` remains an optional *manual diagnostic* for testing
-the model/upgrade machinery; historical replays never establish that a new
-release is deployable.
-
-Inspect `docker logs rkmpp-maintainer-maintainer-1` and the persistent
-`/armbian/rkmpp-maintainer/data/jobs/` artifacts for results.
-
-
-## Candidate delivery and acceptance
-
-Qualified jobs retain `/workspace/jobs/<job>/result.json`,
-`image.tar`, checksums, logs, source patch and hardware reports.
-The owner reviews the PR/diff, imports the matching image, updates only
-the relevant app in Portainer, verifies live playback, and compares
-the running image ID with `result.json:image_id`.
-
-Only then, **if a candidate PR was published**, the owner must mark the draft
-PR *Ready for review* in GitHub and may explicitly authorize its merge from
-the maintainer Console:
-
-```sh
-python3 /opt/maintainer/maintainer.py accept-deployment \
-  --job-id JOB-DIRECTORY-NAME \
-  --observed-image-id sha256:ACTUAL-RUNNING-IMAGE-ID \
-  --confirm-source-reviewed --confirm-live-playback
-```
-
-The controller rechecks the exact PR head, CI results and image evidence
-before merging. Stale revisions or failed checks are rejected.
-A production rollback remains a manual Portainer operation.
-
-Further details: [qualification and known failures](QUALIFICATION.md),
-[deliverable validation](READY_IMAGES.md), [CPU/NPU board evidence](RKNPU-HYBRID.md),
-[source provenance](SOURCE.md). Development/CI uses the separate root
-`compose.yml`; it is **not** the Portainer deployment manifest.
+Run `python3 -m unittest discover -s tests` on Linux. Tests cover restart,
+cooldown, release selection, review checkpoints, source integrity, isolated
+execution, archive verification and host staging. The root `compose.yml` is
+for development and CI. The production stack uses [portainer-stack.yml](portainer-stack.yml).
+`maintainer.py` retains manual diagnostics and historical publication tools.
+The release service uses `release_source.py`, `release_review.py` and
+`release_pipeline.py`. A successful automated run does not establish playback
+on a particular browser or phone. See [board evidence](RKNPU-HYBRID.md).
